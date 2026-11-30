@@ -1,13 +1,11 @@
 {
-  "name": "bot-roa3-v34",
-  "version": "34.0.0",
+  "name": "bot-roa3-v33-2",
+  "version": "33.2.0",
   "main": "index.js",
   "scripts": { "start": "node index.js" },
   "engines": { "node": ">=20.0.0" },
   "dependencies": {
-    "@whiskeysockets/baileys": "7.0.0-rc14",
-    "wa-sound-sticker": "latest",
-    "@ffprobe-installer/ffprobe": "^2.1.2",
+    "@whiskeysockets/baileys": "6.7.24",
     "express": "^4.19.2",
     "qrcode": "^1.5.4",
     "pino": "^9.3.2",
