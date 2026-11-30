@@ -1,13 +1,16 @@
 {
-  "name": "bot-roa3-v33-3",
-  "version": "33.3.0",
+  "name": "bot-roa3-v34",
+  "version": "34.0.0",
   "main": "index.js",
   "scripts": { "start": "node index.js" },
   "engines": { "node": ">=20.0.0" },
   "dependencies": {
-    "@whiskeysockets/baileys": "6.7.24",
+    "@whiskeysockets/baileys": "7.0.0-rc14",
+    "wa-sound-sticker": "latest",
+    "@ffprobe-installer/ffprobe": "^2.1.2",
     "express": "^4.19.2",
     "qrcode": "^1.5.4",
-    "pino": "^9.3.2"
+    "pino": "^9.3.2",
+    "ffmpeg-static": "^5.2.0"
   }
 }
