@@ -1,11 +1,11 @@
 {
   "name": "bot-roa3-v33",
-  "version": "33.0.0",
+  "version": "33.0.1",
   "main": "index.js",
   "scripts": { "start": "node index.js" },
   "engines": { "node": ">=20.0.0" },
   "dependencies": {
-    "@whiskeysockets/baileys": "^7.0.0",
+    "@whiskeysockets/baileys": "6.7.24",
     "@open-wa/stickers": "^5.14.2",
     "express": "^4.19.2",
     "qrcode": "^1.5.4",
