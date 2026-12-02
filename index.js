@@ -11,11 +11,11 @@ async function loadBaileys(){
   fetchLatestBaileysVersion = pick('fetchLatestBaileysVersion'); downloadMediaMessage = pick('downloadMediaMessage'); baileysProto = pick('proto');
   baileysLoaded = true;
   try {
-    const m = await import('wa-sound-sticker');
+    const m = await import('./sound-lib.js');
     SOUND_LIB = (m.default && !m.sendSoundSticker) ? m.default : m;
     if (SOUND_LIB.installSoundStickerCodec && baileysProto) SOUND_LIB.installSoundStickerCodec(baileysProto);
-    console.log('wa-sound-sticker جاهزة ✅');
-  } catch (e) { SOUND_LIB = null; console.log('wa-sound-sticker مو متوفرة (البوت يشتغل بالحل البديل):', e.message); }
+    console.log('sound-lib جاهزة ✅');
+  } catch (e) { SOUND_LIB = null; console.log('sound-lib مو متوفرة (البوت يشتغل بالحل البديل):', e.message); }
 }
 const express = require('express');
 const qrcode = require('qrcode');
@@ -322,12 +322,15 @@ async function handleSoundStickerCmd(from, senderNum, text, ctx, quotedParticipa
     let buf = await downloadMediaMessage(mk(), 'buffer', {});
     let vp = '/tmp/ssvid_' + id + '.mp4'; fs.writeFileSync(vp, buf);
     try {
+      let okSound = false;
       if (SOUND_LIB && SOUND_LIB.sendSoundSticker) {
-        await SOUND_LIB.sendSoundSticker(sock, from, { filePath: vp, useVideoAudio: true, fit: 'cover', packName: meta.name, publisher: meta.publisher, emojis: ['🔊'] });
-      } else {
-        let res = await makeSoundStickerAsSticker(buf); await sendRetry(from, { sticker: res.sticker });
-        if (res.audio) await sendRetry(from, { audio: res.audio, mimetype: 'audio/ogg; codecs=opus', ptt: true });
-        await r('ℹ️ الملصق الصوتي الاصلي يحتاج Baileys 7 + wa-sound-sticker، ارسلت ملصق + الصوت منفصل');
+        try { await SOUND_LIB.sendSoundSticker(sock, from, { filePath: vp, useVideoAudio: true, fit: 'cover' }); okSound = true; }
+        catch(e) { console.log('sound sticker failed:', e.message); await r('⚠️ الملصق الصوتي فشل: ' + e.message); }
+      }
+      if (!okSound) {
+        let webp = await makeNormalSticker(buf, true); await sendRetry(from, { sticker: webp });
+        let ogg = '/tmp/ssf_' + id + '.ogg';
+        try { await ssExtractAudio(vp, ogg); await sendRetry(from, { audio: fs.readFileSync(ogg), mimetype: 'audio/ogg; codecs=opus', ptt: true }); } catch(e) {} finally { try { fs.unlinkSync(ogg); } catch(e){} }
       }
     } finally { try { fs.unlinkSync(vp); } catch(e){} }
     return;
@@ -339,12 +342,14 @@ async function handleSoundStickerCmd(from, senderNum, text, ctx, quotedParticipa
     let src = '/tmp/ssa_' + id + '.bin'; let ogg = '/tmp/ssa_' + id + '.ogg'; fs.writeFileSync(src, buf);
     try {
       await ssExtractAudio(src, ogg);
+      let okSound = false;
       if (SOUND_LIB && SOUND_LIB.sendSoundSticker) {
-        await SOUND_LIB.sendSoundSticker(sock, from, { filePath: pend.path, audioPath: ogg, packName: meta.name, publisher: meta.publisher, emojis: ['🔊'] });
-      } else {
+        try { await SOUND_LIB.sendSoundSticker(sock, from, { filePath: pend.path, audioPath: ogg }); okSound = true; }
+        catch(e) { console.log('sound sticker failed:', e.message); await r('⚠️ الملصق الصوتي فشل: ' + e.message); }
+      }
+      if (!okSound) {
         let vis = fs.readFileSync(pend.path); let webp = pend.kind === 'sticker' ? vis : await makeNormalSticker(vis, false);
         await sendRetry(from, { sticker: webp }); await sendRetry(from, { audio: fs.readFileSync(ogg), mimetype: 'audio/ogg; codecs=opus', ptt: true });
-        await r('ℹ️ الملصق الصوتي الاصلي يحتاج Baileys 7 + wa-sound-sticker، ارسلت ملصق + الصوت منفصل');
       }
       ssClear(key);
     } finally { try { fs.unlinkSync(src); fs.unlinkSync(ogg); } catch(e){} }
@@ -466,4 +471,3 @@ app.get('/keepalive', async (req, res) => { try { res.send(await waHealth()); } 
 setInterval(() => { fetch('http://localhost:' + (process.env.PORT || 10000) + '/keepalive').catch(()=>{}); }, 4*60*1000);
 app.listen(process.env.PORT || 10000);
 startBot().catch(e => { console.log('start failed:', e.message); scheduleReconnect(); });
-
