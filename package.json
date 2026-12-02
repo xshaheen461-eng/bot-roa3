@@ -6,7 +6,6 @@
   "engines": { "node": ">=20.0.0" },
   "dependencies": {
     "@whiskeysockets/baileys": "7.0.0-rc14",
-    "wa-sound-sticker": "latest",
     "@ffprobe-installer/ffprobe": "^2.1.2",
     "express": "^4.19.2",
     "qrcode": "^1.5.4",
