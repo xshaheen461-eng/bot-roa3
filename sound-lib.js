@@ -101,4 +101,3 @@ async function sendSoundSticker(sock, jid, opts) {
 }
 
 module.exports = { installSoundStickerCodec, sendSoundSticker };
-
