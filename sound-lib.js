@@ -60,17 +60,19 @@ async function toOpus(input, out) {
 async function toAnimWebp(input, out, { loopImage, seconds, cover }) {
   const pre = loopImage ? ['-loop', '1', '-t', String(seconds), '-i', input] : ['-t', '10', '-i', input];
   const fit = cover
-    ? 'scale=512:512:force_original_aspect_ratio=increase,crop=512:512'
+    ? 'scale=512:512:force_original_aspect_ratio=increase,crop=512:512,format=rgba' // format=rgba يصلح تشوه الألوان (BT.709 → BT.601)
     : 'scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000';
-  // نحافظ على الفريمات قدر الإمكان ونخفّض الجودة أولاً، وإذا فشلت محاولة (بطء السيرفر) ننتقل لأخف منها
-  const tries = [[15, 45], [15, 30], [12, 35], [10, 30], [8, 20]];
+  // نحافظ على الفريمات قدر الإمكان ونخفّض الجودة أولاً، وإذا كانت المحاولة بطيئة أو فشلت ننتقل لعدد فريمات أقل
+  const tries = [[15, 50], [15, 38], [12, 45], [10, 40], [8, 30]];
   let lastErr = null, slowFps = 999;
   for (const [fps, q] of tries) {
     if (fps >= slowFps) continue;
+    const t0 = Date.now();
     try {
       await run(['-y', '-v', 'error', ...pre, '-an', '-vf', `fps=${fps},${fit}`, '-c:v', 'libwebp_anim', '-loop', '0', '-q:v', String(q), out]);
       const b = fs.readFileSync(out);
       if (b.length <= 900000) return b;
+      if (Date.now() - t0 > 50000) slowFps = fps;
     } catch (e) { lastErr = e; if (/مهلة/.test(e.message)) slowFps = fps; }
   }
   if (lastErr) throw lastErr;
