@@ -10,8 +10,11 @@ let FFMPEG = 'ffmpeg';
 try { FFMPEG = require('ffmpeg-static') || 'ffmpeg'; } catch (e) {}
 
 const run = (args) => new Promise((res, rej) =>
-  execFile(FFMPEG, args, { timeout: 120000, maxBuffer: 1 << 24 }, (e, so, se) =>
-    e ? rej(new Error(String(se || e.message).slice(-300))) : res()));
+  execFile(FFMPEG, ['-nostats', ...args], { timeout: 180000, maxBuffer: 1 << 24 }, (e, so, se) => {
+    if (!e) return res();
+    const msg = String(se || '').split(/[\r\n]+/).filter((l) => l.trim() && !/frame=|bitrate=|speed=/.test(l)).slice(-3).join(' ').slice(-250);
+    rej(new Error(e.killed ? 'انتهت مهلة الترميز (السيرفر بطيء)' : (msg || e.message)));
+  }));
 
 function probe(file) {
   return new Promise((res) => execFile(FFMPEG, ['-hide_banner', '-i', file], { timeout: 30000 }, (e, so, se) => {
@@ -59,12 +62,18 @@ async function toAnimWebp(input, out, { loopImage, seconds, cover }) {
   const fit = cover
     ? 'scale=512:512:force_original_aspect_ratio=increase,crop=512:512'
     : 'scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000';
-  // نخفّض الجودة أولاً ونحافظ على عدد الفريمات قدر الإمكان
-  for (const [fps, q] of [[15, 55], [15, 45], [15, 35], [15, 25], [15, 15], [12, 35], [12, 20], [10, 25], [8, 20]]) {
-    await run(['-y', '-v', 'error', ...pre, '-an', '-vf', `fps=${fps},${fit}`, '-c:v', 'libwebp_anim', '-loop', '0', '-q:v', String(q), '-compression_level', '6', out]);
-    const b = fs.readFileSync(out);
-    if (b.length <= 900000) return b;
+  // نحافظ على الفريمات قدر الإمكان ونخفّض الجودة أولاً، وإذا فشلت محاولة (بطء السيرفر) ننتقل لأخف منها
+  const tries = [[15, 45], [15, 30], [12, 35], [10, 30], [8, 20]];
+  let lastErr = null, slowFps = 999;
+  for (const [fps, q] of tries) {
+    if (fps >= slowFps) continue;
+    try {
+      await run(['-y', '-v', 'error', ...pre, '-an', '-vf', `fps=${fps},${fit}`, '-c:v', 'libwebp_anim', '-loop', '0', '-q:v', String(q), out]);
+      const b = fs.readFileSync(out);
+      if (b.length <= 900000) return b;
+    } catch (e) { lastErr = e; if (/مهلة/.test(e.message)) slowFps = fps; }
   }
+  if (lastErr) throw lastErr;
   throw new Error('حجم الملصق كبير حتى بأقل جودة');
 }
 
