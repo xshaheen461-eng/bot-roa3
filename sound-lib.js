@@ -60,16 +60,17 @@ async function toOpus(input, out) {
 async function toAnimWebp(input, out, { loopImage, seconds, cover }) {
   const pre = loopImage ? ['-loop', '1', '-t', String(seconds), '-i', input] : ['-t', '10', '-i', input];
   const fit = cover
-    ? 'scale=512:512:force_original_aspect_ratio=increase,crop=512:512,format=rgba' // format=rgba يصلح تشوه الألوان (BT.709 → BT.601)
-    : 'scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000';
+    ? 'scale=512:512:flags=lanczos:force_original_aspect_ratio=increase,crop=512:512,format=rgba' // format=rgba يصلح تشوه الألوان (BT.709 → BT.601)
+    : 'scale=512:512:flags=lanczos:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000';
   // نحافظ على الفريمات قدر الإمكان ونخفّض الجودة أولاً، وإذا كانت المحاولة بطيئة أو فشلت ننتقل لعدد فريمات أقل
-  const tries = [[15, 50], [15, 38], [12, 45], [10, 40], [8, 30]];
+  // نبدأ بأعلى جودة ونخفّض فقط لو الحجم تعدّى الحد (قبل كان يبدأ من 50 فيطلع مكسّر)
+  const tries = [[15, 78], [15, 68], [15, 58], [15, 50], [12, 55], [10, 48], [8, 38]];
   let lastErr = null, slowFps = 999;
   for (const [fps, q] of tries) {
     if (fps >= slowFps) continue;
     const t0 = Date.now();
     try {
-      await run(['-y', '-v', 'error', ...pre, '-an', '-vf', `fps=${fps},${fit}`, '-c:v', 'libwebp_anim', '-loop', '0', '-q:v', String(q), out]);
+      await run(['-y', '-v', 'error', ...pre, '-an', '-vf', `fps=${fps},${fit}`, '-c:v', 'libwebp_anim', '-loop', '0', '-q:v', String(q), '-compression_level', '4', out]);
       const b = fs.readFileSync(out);
       if (b.length <= 900000) return b;
       if (Date.now() - t0 > 50000) slowFps = fps;
