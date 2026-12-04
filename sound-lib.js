@@ -68,21 +68,29 @@ async function toAnimWebp(input, out, { loopImage, seconds, cover }) {
     ? 'scale=512:512:flags=lanczos:force_original_aspect_ratio=increase,crop=512:512,format=rgba' // format=rgba يصلح تشوه الألوان (BT.709 → BT.601)
     : 'scale=512:512:flags=lanczos:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000';
   // نحافظ على الفريمات قدر الإمكان ونخفّض الجودة أولاً، وإذا كانت المحاولة بطيئة أو فشلت ننتقل لعدد فريمات أقل
-  // نبدأ بأعلى جودة ونخفّض فقط لو الحجم تعدّى الحد (قبل كان يبدأ من 50 فيطلع مكسّر)
-  const tries = [[15, 78], [15, 68], [15, 58], [15, 50], [12, 55], [10, 48], [8, 38]];
-  let lastErr = null, slowFps = 999;
-  for (const [fps, q] of tries) {
-    if (fps >= slowFps) continue;
+  // نبدأ بأعلى جودة، ولو الحجم تعدّى الحد نقفز مباشرة لخطوة مناسبة (حسب نسبة الحجم) بدل ما نجرب كل الخطوات
+  const LIMIT = 900000;
+  const tries = [[15, 78], [15, 68], [15, 58], [15, 50], [12, 55], [12, 45], [10, 48], [10, 38], [8, 38], [8, 30], [6, 30], [6, 22]];
+  const qf = (q) => (q >= 85 ? 1.5 : q >= 74 ? 1 : q >= 63 ? 0.84 : q >= 52 ? 0.73 : q >= 45 ? 0.65 : q >= 38 ? 0.58 : q >= 30 ? 0.5 : 0.45);
+  let lastErr = null, slowFps = 999, ref = null;
+  for (let i = 0; i < tries.length; i++) {
+    const [fps, q] = tries[i];
+    if (fps >= slowFps && i < tries.length - 1) continue;
+    if (ref && i < tries.length - 1) {
+      const est = ref.size * (fps / ref.fps) * (qf(q) / qf(ref.q));
+      if (est > LIMIT * 1.2) continue;
+    }
     const t0 = Date.now();
     try {
       await run(['-y', '-v', 'error', ...pre, '-an', '-vf', `fps=${fps},${fit}`, '-c:v', 'libwebp_anim', '-loop', '0', '-q:v', String(q), '-compression_level', '4', out]);
       const b = fs.readFileSync(out);
-      if (b.length <= 900000) return b;
+      if (b.length <= LIMIT) return b;
+      ref = { size: b.length, fps, q };
       if (Date.now() - t0 > 50000) slowFps = fps;
     } catch (e) { lastErr = e; if (/مهلة/.test(e.message)) slowFps = fps; }
   }
   if (lastErr) throw lastErr;
-  throw new Error('حجم الملصق كبير حتى بأقل جودة');
+  throw new Error('حجم الملصق كبير حتى بأقل جودة (الفيديو كله حركة وتفاصيل، جرّب مقطع أقصر أو أهدأ)');
 }
 
 
