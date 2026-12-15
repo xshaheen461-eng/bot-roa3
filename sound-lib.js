@@ -81,6 +81,10 @@ async function toAnimWebp(input, out, { loopImage, seconds, cover, maxSeconds })
   const tiers = [1, 0.8, 0.65, 0.5].map((k) => Math.max(5, Math.round(srcFps * k * 100) / 100));
   let tries = [];
   for (const f of tiers) for (const [p, q] of steps) tries.push([f, q, p]);
+  // خطوات طوارئ للفيديوهات الطويلة/الكثيرة الحركة: نقلل الفريمات والدقة والجودة اكثر (آخر حل بدل ما يفشل)
+  const rescue = [];
+  for (const f of [8, 6, 5, 4, 3, 2]) for (const [p, q] of [[256, 24], [224, 20], [192, 18], [160, 15], [128, 12]]) rescue.push([f, q, p]);
+  tries = tries.concat(rescue);
   const seen = new Set(); tries = tries.filter((t) => { const k = t.join('/'); if (seen.has(k)) return false; seen.add(k); return true; });
   const qf = (q) => (q >= 85 ? 1.5 : q >= 74 ? 1 : q >= 63 ? 0.84 : q >= 52 ? 0.73 : q >= 45 ? 0.65 : q >= 38 ? 0.58 : q >= 30 ? 0.5 : 0.45);
   let lastErr = null, slowFps = 999, ref = null;
@@ -93,7 +97,7 @@ async function toAnimWebp(input, out, { loopImage, seconds, cover, maxSeconds })
     }
     const t0 = Date.now();
     try {
-      await run(['-y', '-v', 'error', ...pre, '-an', '-vf', `fps=${fps},${fitFor(px)}`, '-c:v', 'libwebp_anim', '-loop', '0', '-q:v', String(q), '-compression_level', '4', out]);
+      await run(['-y', '-v', 'error', ...pre, '-an', '-vf', `fps=${fps},${fitFor(px)}`, '-c:v', 'libwebp_anim', '-loop', '0', '-q:v', String(q), '-compression_level', (px <= 256 && fps <= 8 ? '6' : '4'), out]);
       const b = fs.readFileSync(out);
       if (b.length <= LIMIT) return b;
       ref = { size: b.length, fps, q, px };
