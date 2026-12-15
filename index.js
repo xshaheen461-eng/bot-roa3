@@ -832,7 +832,13 @@ async function startBot() {
     for (const m of up.messages) { if (m.key && _fd.has(m.key.id)) continue; const _t0 = process.hrtime.bigint(); try {
         // ===== ميزة كشف الرقم المخفي (kashf.js) =====
         try { if (m.message && m.key && m.key.id && !__kashfSeen.has(m.key.id) && !(m.messageTimestamp && (Date.now()/1000 - m.messageTimestamp > 30))) { __kashfSeen.add(m.key.id); if (__kashfSeen.size > 1000) __kashfSeen.clear();
-          await kashfCommand(sock, m);          // .كشف عند المنشن / جهة الاتصال / الرد
+          await kashfCommand(sock, m, {
+            getNum: getNum,
+            lookupLid: (n) => lidMap[n] || '',
+            linkLid: linkLidToPhone,
+            nameOf: (arr) => nameOfAny(arr),
+            isOwnerMsg: (mm) => { const _s = mm.key.participant || mm.key.remoteJid; const _p = mm.key.participantPn || _s; return !!(mm.key.fromMe || isOwner(getNum(_s)) || isOwner(resolvePhone(_s, _p))); }
+          });          // .كشف عند المنشن / جهة الاتصال / الرد
           await autoContactReveal(sock, m);     // كشف تلقائي عند إرسال جهة اتصال في القروب
         } } catch (e) { console.error('خطأ kashf:', e && e.message); }
         // =============================================
