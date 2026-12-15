@@ -26,9 +26,57 @@ function probe(file) {
 }
 
 // تعليم المكتبة كيف ترمّز النوع الجديد (إرسال فقط)
+// قارئ protobuf بسيط: يرجّع الحقول المرمّزة بطول (wire type 2) داخل مقطع من البايتات
+function _rv(b, p) { let r = 0, s = 0, x; do { x = b[p++]; r += (x & 0x7f) * Math.pow(2, s); s += 7; } while ((x & 0x80) && p < b.length); return [r, p]; }
+function _fields(b, start, end) {
+  const out = []; let p = start;
+  while (p < end) {
+    let t; [t, p] = _rv(b, p); const f = Math.floor(t / 8), w = t % 8;
+    if (w === 0) { [, p] = _rv(b, p); } else if (w === 1) p += 8; else if (w === 5) p += 4;
+    else if (w === 2) { let l; [l, p] = _rv(b, p); out.push({ f, s: p, e: p + l }); p += l; } else break;
+  }
+  return out;
+}
+// تعليم المكتبة كيف تقرأ الملصق الصوتي المستلم (حقل 134 ثم حقل 26 داخل الستيكر) - يظهر في message.audioStickerMessage
+function installSoundStickerDecoder(proto) {
+  const M = proto && proto.Message;
+  if (!M || M.__soundStickerDecodePatched) return !!(M && M.__soundStickerDecodePatched);
+  const decM = M.decode;
+  M.decode = function (r, l) {
+    let buf = null, start = 0, end = 0;
+    try {
+      if (r && r.buf && typeof r.pos === 'number') { buf = r.buf; start = r.pos; end = l === undefined ? r.len : r.pos + l; }
+      else if (r && r.length !== undefined) { buf = r; start = 0; end = l === undefined ? r.length : l; }
+    } catch (e) { buf = null; }
+    const msg = decM.apply(this, arguments);
+    try {
+      if (buf && msg) {
+        for (const fp of _fields(buf, start, end)) {
+          if (fp.f !== 134) continue;
+          for (const f2 of _fields(buf, fp.s, fp.e)) {
+            if (f2.f !== 1) continue;
+            const inner = decM.call(this, buf.subarray(f2.s, f2.e));
+            if (inner && inner.stickerMessage) {
+              for (const f3 of _fields(buf, f2.s, f2.e)) {
+                if (f3.f !== 26) continue;
+                for (const f4 of _fields(buf, f3.s, f3.e)) if (f4.f === 26) inner.stickerMessage.audioMessage = M.AudioMessage.decode(buf.subarray(f4.s, f4.e));
+              }
+            }
+            msg.audioStickerMessage = { message: inner };
+          }
+        }
+      }
+    } catch (e) {}
+    return msg;
+  };
+  M.__soundStickerDecodePatched = true;
+  return true;
+}
+
 function installSoundStickerCodec(proto) {
   const M = proto && proto.Message;
   if (!M) return false;
+  try { installSoundStickerDecoder(proto); } catch (e) {}
   if (!M.__soundStickerPatched) {
     const encM = M.encode, encS = M.StickerMessage.encode;
     M.encode = function (m, w) {
@@ -88,12 +136,20 @@ async function toAnimWebp(input, out, { loopImage, seconds, cover, maxSeconds })
   const seen = new Set(); tries = tries.filter((t) => { const k = t.join('/'); if (seen.has(k)) return false; seen.add(k); return true; });
   const qf = (q) => (q >= 85 ? 1.5 : q >= 74 ? 1 : q >= 63 ? 0.84 : q >= 52 ? 0.73 : q >= 45 ? 0.65 : q >= 38 ? 0.58 : q >= 30 ? 0.5 : 0.45);
   let lastErr = null, slowFps = 999, ref = null;
+  // معايرة سريعة: نرمّز عينة 3 ثواني من وسط الفيديو ونقدّر حجم الملف الكامل، فنبدأ مباشرة من اعدادات مناسبة
+  if (!loopImage && dur > 6) {
+    const sl = 3, rf = Math.min(12, srcFps), rq = 40, rp = 384, smp = out + '.smp.webp';
+    try {
+      await run(['-y', '-v', 'error', '-ss', String(Math.max(0, (dur - sl) / 2)), '-t', String(sl), '-i', input, '-an', '-vf', `fps=${rf},${fitFor(rp)}`, '-c:v', 'libwebp_anim', '-loop', '0', '-q:v', String(rq), '-compression_level', '4', smp]);
+      ref = { size: (fs.statSync(smp).size / sl) * dur, fps: rf, q: rq, px: rp, fromSample: true };
+    } catch (e) {} finally { try { fs.unlinkSync(smp); } catch (e) {} }
+  }
   for (let i = 0; i < tries.length; i++) {
     const [fps, q, px] = tries[i];
     if (fps >= slowFps && px >= (ref ? ref.px : 0) && i < tries.length - 1) continue;
     if (ref && i < tries.length - 1) {
       const est = ref.size * (fps / ref.fps) * (qf(q) / qf(ref.q)) * Math.pow(px / ref.px, 2);
-      if (est > LIMIT * 1.2) continue;
+      if (est > LIMIT * (ref.fromSample ? 1.05 : 1.2)) continue;
     }
     const t0 = Date.now();
     try {
@@ -148,9 +204,10 @@ async function sendSoundSticker(sock, jid, opts) {
   if (!installSoundStickerCodec(proto)) throw new Error('فشل الفحص الذاتي لترميز الملصق الصوتي');
 
   const input = opts.filePath;
+  const reuse = opts.audioMessage || null; // صوت جاهز من ملصق صوتي موجود (لتغيير الحقوق بدون اعادة ترميز)
   const audioSrc = opts.audioPath || (opts.useVideoAudio ? input : null);
-  if (!audioSrc) throw new Error('ما فيه مصدر صوت');
-  const hasAudio = (await probe(audioSrc)).hasAudio;
+  if (!audioSrc && !reuse) throw new Error('ما فيه مصدر صوت');
+  const hasAudio = reuse ? true : (await probe(audioSrc)).hasAudio;
   const inExt = path.extname(input).toLowerCase();
   // فيديو بدون صوت: نرسله ملصق متحرك عادي بطول الفيديو كامل بدل ما نرمي خطأ
   if (!hasAudio && !(opts.useVideoAudio && !opts.audioPath && inExt !== '.webp' && !['.jpg', '.jpeg', '.png'].includes(inExt))) throw new Error('الملف ما فيه صوت');
@@ -165,8 +222,8 @@ async function sendSoundSticker(sock, jid, opts) {
       await sock.sendMessage(jid, { sticker: wsil });
       return;
     }
-    await toOpus(audioSrc, ogg, maxSec);
-    const seconds = Math.max(1, Math.min(maxSec, Math.round((await probe(ogg)).duration) || 10));
+    if (!reuse) await toOpus(audioSrc, ogg, maxSec);
+    const seconds = reuse ? (Number(reuse.seconds) || 10) : Math.max(1, Math.min(maxSec, Math.round((await probe(ogg)).duration) || 10));
     let webp;
     if (ext === '.webp') webp = fs.readFileSync(input);
     else webp = await toAnimWebp(input, webpPath, { loopImage: ['.jpg', '.jpeg', '.png'].includes(ext), seconds: Math.min(seconds, 4), cover: opts.fit === 'cover', maxSeconds: maxSec });
@@ -174,7 +231,7 @@ async function sendSoundSticker(sock, jid, opts) {
     if (opts.packName || opts.publisher) webp = addStickerExif(webp, opts.packName, opts.publisher);
     const up = { upload: sock.waUploadToServer };
     const { stickerMessage } = await prepare({ sticker: webp }, up);
-    const { audioMessage } = await prepare({ audio: fs.readFileSync(ogg), mimetype: 'audio/ogg; codecs=opus', seconds }, up);
+    const audioMessage = reuse ? reuse : (await prepare({ audio: fs.readFileSync(ogg), mimetype: 'audio/ogg; codecs=opus', seconds }, up)).audioMessage;
     stickerMessage.isAnimated = webp.includes(Buffer.from('ANIM'));
     stickerMessage.width = 512; stickerMessage.height = 512;
     stickerMessage.audioMessage = audioMessage;
@@ -183,4 +240,4 @@ async function sendSoundSticker(sock, jid, opts) {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
-module.exports = { installSoundStickerCodec, sendSoundSticker, addStickerExif, toAnimWebp };
+module.exports = { installSoundStickerCodec, installSoundStickerDecoder, sendSoundSticker, addStickerExif, toAnimWebp };
