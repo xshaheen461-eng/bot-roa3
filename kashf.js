@@ -1,323 +1,364 @@
-// kashf.js — كشف الرقم الحقيقي خلف @lid
-//
-// الاستخدام من index.js:
-//   const { kashfCommand, autoContactReveal, harvestLid } = require('./kashf');
-//   // في كل رسالة واردة (قبل أي شيء):
-//   harvestLid(sock, m);
-//   await kashfCommand(sock, m, helpers);
-//   await autoContactReveal(sock, m);
-//
-// helpers:
-//   getNum(jid), nameOf([nums]), isOwnerMsg(m)
+// kashf.js - v2 - كشف الرقم المخفي بأقصى عدد من المصادر
+// ملاحظة: واتساب يحمي الخصوصية. البوت يجيب الرقم فقط إذا كان متاحاً
+// من أحد المصادر (participantPn / cache / getPNForLID / groupMeta ...)
 
-const fs = require('fs');
-const path = require('path');
+const _hooks = { link: () => {}, lookup: () => '' };
 
-const ONLY_OWNER = true;
-const AUTO_REVEAL_GROUPS = null;
-const MAP_FILE = path.join(__dirname, 'lidmap.json');
-
-// ============ خريطة lid -> رقم (دائمة على القرص) ============
-let lidMap = {};
-try { lidMap = JSON.parse(fs.readFileSync(MAP_FILE, 'utf8')); } catch (e) {}
-
-function saveMap() {
-    try { fs.writeFileSync(MAP_FILE, JSON.stringify(lidMap, null, 2)); } catch (e) {}
+function setHooks(h) {
+  if (h && typeof h.link === 'function') _hooks.link = h.link;
+  if (h && typeof h.lookup === 'function') _hooks.lookup = h.lookup;
 }
 
-const defaultGetNum = (j) => String(j || '').split('@')[0].split(':')[0];
-
-function rememberLink(lidJid, pnJid) {
-    if (!lidJid || !pnJid) return;
-    const lid = defaultGetNum(lidJid);
-    const pn  = defaultGetNum(pnJid);
-    if (!lid || !pn || lid === pn) return;
-    if (lidMap[lid] === pn) return;
-    lidMap[lid] = pn;
-    saveMap();
-    console.log(`[kashf] ربط جديد: ${lid}@lid -> +${pn}`);
+function _digits(s) {
+  return String(s || '').split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
 }
 
-// ============ الحصّاد: يجمع الروابط من كل مكان ============
-// نادِها في كل رسالة واردة. تجمع lid→pn من:
-//  1) الرسائل اللي فيها participant بنوعين (lid + pn) — أشهر حالة
-//  2) contextInfo للرسائل المقتبَسة
-//  3) contactMessage المرسلة
-//  4) أحداث group-participants-update
-function harvestLid(sock, m) {
+function _isValidPhone(n) {
+  return !!n && n.length >= 9 && n.length <= 15;
+}
+
+// استخراج كل المصادر المحتملة من الرسالة والسياق
+function _extractPNSources(msgKey, contextInfo, quotedParticipant) {
+  const out = [];
+  if (msgKey) {
+    if (msgKey.participantPn) out.push(msgKey.participantPn);
+    if (msgKey.participantAlt) out.push(msgKey.participantAlt);
+    if (msgKey.remoteJidAlt) out.push(msgKey.remoteJidAlt);
+  }
+  if (contextInfo) {
+    if (contextInfo.participant) out.push(contextInfo.participant);
+    if (contextInfo.participantPn) out.push(contextInfo.participantPn);
+  }
+  if (quotedParticipant) out.push(quotedParticipant);
+  return out.filter(Boolean);
+}
+
+// محاولة إيجاد الرقم داخل قائمة مشاركين
+function _findPhoneInParticipants(participants, lidNum) {
+  if (!Array.isArray(participants)) return null;
+  for (const p of participants) {
+    const pid = _digits(p.id);
+    const plid = _digits(p.lid || '');
+    if (pid !== lidNum && plid !== lidNum) continue;
+    if (p.phoneNumber) {
+      const n = _digits(p.phoneNumber);
+      if (_isValidPhone(n) && n !== lidNum) return n;
+    }
+  }
+  return null;
+}
+
+// محاولة شاملة لتحويل LID إلى رقم
+async function _resolvePhone(sock, lidNum, opts, h) {
+  opts = opts || {};
+  h = h || {};
+  const linkFn = h.linkLid || _hooks.link;
+  const lookupFn = h.lookupLid || _hooks.lookup;
+  const tried = [];
+
+  // 1) participantPn / participantAlt / contextInfo
+  const sources = _extractPNSources(opts.msgKey, opts.contextInfo, opts.quotedParticipant);
+  for (const c of sources) {
+    const cs = String(c);
+    if (cs.endsWith('@lid')) continue; // هذا LID ثاني، تجاهل
+    const n = _digits(cs);
+    if (!_isValidPhone(n) || n === lidNum) continue;
+    if (cs.endsWith('@s.whatsapp.net') || /^\d+$/.test(cs)) {
+      try { linkFn(lidNum, n); } catch (_) {}
+      return { phone: n, source: 'participantPn' };
+    }
+  }
+  tried.push('participantPn');
+
+  // 2) الكاش الداخلي (lidMap)
+  try {
+    const cached = lookupFn(lidNum);
+    if (cached && cached !== lidNum && _isValidPhone(cached)) {
+      return { phone: cached, source: 'cache' };
+    }
+  } catch (_) {}
+  tried.push('cache');
+
+  // 3) getPNForLID API + الـ cache الداخلي للـ lidMapping
+  try {
+    const lm = sock.signalRepository && sock.signalRepository.lidMapping;
+    if (lm) {
+      // 3a) الـ map الداخلي
+      try {
+        if (lm.lidToPN) {
+          const v1 = lm.lidToPN[lidNum + '@lid'] || lm.lidToPN[lidNum];
+          const n1 = _digits(v1);
+          if (_isValidPhone(n1) && n1 !== lidNum) {
+            try { linkFn(lidNum, n1); } catch (_) {}
+            return { phone: n1, source: 'lidMapping.cache' };
+          }
+        }
+      } catch (_) {}
+      // 3b) الـ API
+      if (typeof lm.getPNForLID === 'function') {
+        const pn = await lm.getPNForLID(lidNum + '@lid');
+        const n = _digits(pn);
+        if (_isValidPhone(n) && n !== lidNum) {
+          try { linkFn(lidNum, n); } catch (_) {}
+          return { phone: n, source: 'getPNForLID' };
+        }
+      }
+    }
+  } catch (_) {}
+  tried.push('getPNForLID');
+
+  // 4) onWhatsApp (يحاول استعلام السيرفر بالـ LID)
+  try {
+    if (typeof sock.onWhatsApp === 'function') {
+      const r = await sock.onWhatsApp(lidNum + '@s.whatsapp.net');
+      if (Array.isArray(r) && r[0]) {
+        const j = r[0].jid || r[0].phone || '';
+        const n = _digits(j);
+        if (_isValidPhone(n) && n !== lidNum) {
+          try { linkFn(lidNum, n); } catch (_) {}
+          return { phone: n, source: 'onWhatsApp' };
+        }
+      }
+    }
+  } catch (_) {}
+  tried.push('onWhatsApp');
+
+  // 5) بيانات القروب الحالي
+  if (opts.groupJid) {
     try {
-        if (!m || !m.key) return;
-        const msg = m.message || {};
-        const ctx = msg.extendedTextMessage?.contextInfo ||
-                    msg.imageMessage?.contextInfo ||
-                    msg.videoMessage?.contextInfo ||
-                    msg.contactMessage?.contextInfo ||
-                    msg.documentMessage?.contextInfo || null;
+      const meta = await sock.groupMetadata(opts.groupJid);
+      const found = _findPhoneInParticipants(meta.participants, lidNum);
+      if (found) {
+        try { linkFn(lidNum, found); } catch (_) {}
+        return { phone: found, source: 'groupMeta' };
+      }
+    } catch (_) {}
+  }
+  tried.push('groupMeta');
 
-        // في القروبات: participant أحياناً @lid والمقتبَسة participant @s.whatsapp.net
-        if (ctx) {
-            const quoted = ctx.participant;
-            if (quoted) {
-                // البوت أحياناً يعرف الرقم من إشارة داخل contextInfo نفسها
-                if (ctx.mentionedJid) {
-                    for (const mj of ctx.mentionedJid) {
-                        if (!String(mj).endsWith('@lid')) {
-                            // المنشن برقم + مشارك بـ lid = ربط محتمل (نفس الشخص لما يرد على منشنه)
-                            if (String(quoted).endsWith('@lid') && ctx.mentionedJid.length === 1) {
-                                rememberLink(quoted, mj);
-                            }
-                            break;
-                        }
-                    }
-                }
-                // الرسائل المقتبسة كثير منها تحمل stubMsg / mediaKey ما يفيد، نتجاهل
-            }
+  // 6) مسح كل القروبات (بطيء لكن شامل)
+  if (opts.deep !== false) {
+    try {
+      const all = await sock.groupFetchAllParticipating();
+      for (const gjid in all) {
+        const g = all[gjid];
+        if (!g || !g.participants) continue;
+        const found = _findPhoneInParticipants(g.participants, lidNum);
+        if (found) {
+          try { linkFn(lidNum, found); } catch (_) {}
+          return { phone: found, source: 'allGroups' };
         }
+      }
+    } catch (_) {}
+  }
+  tried.push('allGroups');
 
-        // رسائل contactMessage: sender ممكن lid، والـ vcard فيها رقم — ما نربطهم
-        // إلا إذا جهة الاتصال هي للمرسل نفسه (شائع: الناس ترسل بطاقتها)
-        const cm = msg.contactMessage;
-        if (cm && cm.vcard) {
-            const sender = m.key.participant || m.key.remoteJid;
-            const vn = numberFromVcard(cm.vcard);
-            if (vn && String(sender).endsWith('@lid')) rememberLink(sender, vn + '@s.whatsapp.net');
-        }
-
-        // الفائدة الأكبر: Baileys الحديث يضيف senderPn/senderLid في بعض الستَبّات
-        const pn = m.key?.senderPn || m.senderPn || null;
-        const lid = m.key?.senderLid || m.senderLid || (String(m.key.participant || '').endsWith('@lid') ? defaultGetNum(m.key.participant) : null);
-        if (pn && lid) rememberLink(lid + '@lid', pn + '@s.whatsapp.net');
-    } catch (e) {}
+  return { phone: null, tried };
 }
 
-// نادِها من مستمع group-participants-update في index.js:
-//   sock.ev.on('group-participants-update', (u) => require('./kashf').harvestGroupUpdate(u));
-function harvestGroupUpdate(update) {
-    try {
-        // الأكشن promote/demote أحياناً يحمل jid بنوعين، نتجاهل إذا ما فيه
-        const j = update.jids && update.jids[0];
-        if (j && typeof j === 'object') {
-            rememberLink(j.lid, j.pn);
-        }
-    } catch (e) {}
-}
+// ===== الأمر .كشف =====
+async function kashfCommand(sock, m, h) {
+  try {
+    if (!m || !m.key || !m.message) return;
+    const from = m.key.remoteJid;
+    if (!from || !from.endsWith('@g.us')) return;
 
-// ============ تحويل أي JID إلى رقم حقيقي ============
-async function resolveRealNumber(sock, jid, groupJid, h) {
-    const getNum = h.getNum || defaultGetNum;
-    if (!jid) return { number: '', hidden: true };
-    if (!String(jid).endsWith('@lid')) return { number: getNum(jid), hidden: false };
+    // استخرج نص الرسالة من كل الأنواع الممكنة
+    const msg = m.message;
+    let text = '';
+    if (msg.conversation) text = msg.conversation;
+    else if (msg.extendedTextMessage && msg.extendedTextMessage.text) text = msg.extendedTextMessage.text;
+    else if (msg.imageMessage && msg.imageMessage.caption) text = msg.imageMessage.caption;
+    else if (msg.videoMessage && msg.videoMessage.caption) text = msg.videoMessage.caption;
+    else if (msg.documentMessage && msg.documentMessage.caption) text = msg.documentMessage.caption;
+    text = String(text || '').trim();
 
-    const lidNum = getNum(jid);
-    const lidJid = lidNum + '@lid';
+    // فعّل فقط على .كشف
+    if (!/^[.．]\s*كشف\b/i.test(text)) return;
 
-    // 1) خريطتنا المحصودة (الأقوى)
-    if (lidMap[lidNum]) return { number: lidMap[lidNum], hidden: false };
+    // مالك فقط
+    if (!h.isOwnerMsg || !h.isOwnerMsg(m)) return;
 
-    // 2) lidMapping الداخلية في Baileys
-    try {
-        const lm = sock.signalRepository?.lidMapping;
-        if (lm?.getPNForLID) {
-            const pn = await lm.getPNForLID(lidJid);
-            if (pn && getNum(pn) !== lidNum) {
-                rememberLink(lidJid, pn);
-                return { number: getNum(pn), hidden: false };
-            }
-        }
-        // بعض الإصدارات: store مباشر
-        if (lm?.lidToPN) {
-            const pn = lm.lidToPN.get?.(lidJid) || lm.lidToPN[lidJid];
-            if (pn) { rememberLink(lidJid, pn); return { number: getNum(pn), hidden: false }; }
-        }
-    } catch (e) {}
+    // استخرج السياق (الرد والمنشن)
+    const ctx = (msg.extendedTextMessage && msg.extendedTextMessage.contextInfo) ||
+                (msg.imageMessage && msg.imageMessage.contextInfo) ||
+                (msg.videoMessage && msg.videoMessage.contextInfo) ||
+                (msg.documentMessage && msg.documentMessage.contextInfo) ||
+                (msg.audioMessage && msg.audioMessage.contextInfo) || {};
 
-    // 3) أعضاء القروب — نفحص كل الحقول الممكنة لكل مشارك
-    if (groupJid && String(groupJid).endsWith('@g.us')) {
-        try {
-            const meta = await sock.groupMetadata(groupJid);
-            const p = (meta.participants || []).find(
-                (x) => getNum(x.lid) === lidNum || getNum(x.id) === lidNum
-            );
-            if (p) {
-                const cands = [p.phoneNumber, p.pn, p.jid, p.id, p.contact];
-                for (const c of cands) {
-                    if (c && String(c).endsWith('@s.whatsapp.net')) {
-                        rememberLink(lidJid, c);
-                        return { number: getNum(c), hidden: false };
-                    }
-                }
-            }
-        } catch (e) {}
+    let targetJid = null;
+    let quotedParticipant = null;
+
+    // 1) رد على رسالة → الهدف = مرسل الرسالة المقتبسة
+    if (ctx.quotedMessage) {
+      quotedParticipant = ctx.participant || ctx.participantPn || null;
+      targetJid = quotedParticipant;
     }
 
-    // 4) إذا كان @lid رقمه الصريح مرة كان رقماً حقيقياً (واتساب يعيد استخدام الليد القديم)
-    // تجربة onWhatsApp بالرقم نفسه كآخر محاولة
-    try {
-        const [res] = await sock.onWhatsApp(lidNum + '@s.whatsapp.net');
-        if (res?.exists) {
-            rememberLink(lidJid, res.jid);
-            return { number: getNum(res.jid), hidden: false };
-        }
-    } catch (e) {}
-
-    return { number: lidNum, hidden: true };
-}
-
-function getContextInfo(msg) {
-    const m = msg.message || {};
-    return m.extendedTextMessage?.contextInfo || m.imageMessage?.contextInfo ||
-           m.videoMessage?.contextInfo || null;
-}
-
-function numberFromVcard(vcard) {
-    if (!vcard) return '';
-    const mt = vcard.match(/waid=(\d+)/) || vcard.match(/TEL[^:]*:\s*\+?([\d\s-]+)/);
-    return mt ? mt[1].replace(/[^\d]/g, '') : '';
-}
-
-// ============ أمر .كشف ============
-async function kashfCommand(sock, m, helpers) {
-    const h = helpers || {};
-    try {
-        const raw =
-            m.message?.conversation ||
-            m.message?.extendedTextMessage?.text ||
-            m.message?.imageMessage?.caption ||
-            m.message?.videoMessage?.caption || '';
-        const body = String(raw).replace(/[\u200e\u200f\u202a-\u202e]/g, '').trim();
-        if (!body.startsWith('.')) return false;
-
-        const command = body.slice(1).trim().split(/\s+/)[0];
-        if (command !== 'كشف') return false;
-
-        const chat = m.key.remoteJid;
-        if (!chat || !chat.endsWith('@g.us')) {
-            await sock.sendMessage(chat, { text: '❗ هذا الأمر يعمل داخل القروبات فقط.' }, { quoted: m });
-            return true;
-        }
-
-        if (ONLY_OWNER && !(m.key.fromMe || (h.isOwnerMsg && h.isOwnerMsg(m)))) return false;
-
-        let targetJid = null;
-        let source = '';
-        const ctx = getContextInfo(m);
-
-        if (ctx?.mentionedJid?.length > 0) {
-            targetJid = ctx.mentionedJid[0];
-            source = 'المنشن';
-        }
-        if (!targetJid && ctx?.participant) {
-            targetJid = ctx.participant;
-            source = 'الرد على رسالته';
-        }
-        if (!targetJid) {
-            const cm = m.message?.contactMessage || m.message?.contactsArrayMessage;
-            if (cm) {
-                const vcard = cm.vcard || cm.contacts?.[0]?.vcard;
-                const n = numberFromVcard(vcard);
-                if (n) { targetJid = n + '@s.whatsapp.net'; source = 'جهة الاتصال'; }
-            }
-        }
-
-        if (!targetJid) {
-            await sock.sendMessage(chat, {
-                text: '❗ منشن الشخص أو رد على رسالته مع الأمر.\nمثال: .كشف @الشخص'
-            }, { quoted: m });
-            return true;
-        }
-
-        const getNum = h.getNum || defaultGetNum;
-        const lidOriginal = String(targetJid).endsWith('@lid') ? getNum(targetJid) : '';
-        const { number, hidden } = await resolveRealNumber(sock, targetJid, chat, h);
-
-        // الاسم
-        let name = '';
-        try { if (h.nameOf) name = h.nameOf([number, lidOriginal]) || ''; } catch (e) {}
-        if (!name) {
-            try {
-                const meta = await sock.groupMetadata(chat);
-                const p = (meta.participants || []).find(
-                    (x) => getNum(x.id) === getNum(targetJid) || (lidOriginal && getNum(x.lid) === lidOriginal)
-                );
-                if (p) name = p.name || p.notify || '';
-            } catch (e) {}
-        }
-        if (!name) name = 'غير معروف';
-
-        // الصورة
-        let pfp = null;
-        const pfpJid = hidden ? targetJid : number + '@s.whatsapp.net';
-        try { pfp = await sock.profilePictureUrl(pfpJid, 'image'); } catch (e) {}
-
-        let info = '『 🔍 كَشـف الـرقـم 』\n\n';
-        info += `👤 *الاسم:* ${name}\n`;
-        if (hidden) {
-            info += `📱 *الرقم:* ⚠️ تعذّر الحصول عليه\n`;
-            info += `🆔 *المعرّف (LID):* ${number}\n`;
-        } else {
-            info += `📱 *الرقم:* +${number}\n`;
-            info += `🔗 *الرابط:* wa.me/${number}\n`;
-        }
-        if (lidOriginal && !hidden) info += `🔒 *المعرّف المخفي:* ${lidOriginal}\n`;
-        info += `📡 *المصدر:* ${source}\n\n`;
-        info += hidden
-            ? '⚠️ واتساب ما أعطى البوت الربط بين هذا المعرّف ورقمه بعد. البوت يصيد الروابط تلقائياً — أول ما يتفاعل هذا الشخص بأي طريقة تنكشف، جرّب ثانية.'
-            : '✅ تم الكشف.';
-
-        if (pfp) {
-            await sock.sendMessage(chat, { image: { url: pfp }, caption: info }, { quoted: m });
-        } else {
-            await sock.sendMessage(chat, { text: info }, { quoted: m });
-        }
-        return true;
-    } catch (err) {
-        console.error('خطأ في kashf:', err);
-        return false;
+    // 2) منشن
+    if (!targetJid && ctx.mentionedJid && ctx.mentionedJid.length) {
+      targetJid = ctx.mentionedJid[0];
     }
+
+    // 3) رقم مكتوب في الأمر
+    if (!targetJid) {
+      const nums = text.match(/\d{9,15}/g);
+      if (nums && nums.length) targetJid = nums[0];
+    }
+
+    if (!targetJid) {
+      await sock.sendMessage(from, {
+        text: '❌ الطريقة:\n• رد على رسالة الشخص واكتب .كشف\n• أو امنشنه واكتب .كشف'
+      }, { quoted: m });
+      return;
+    }
+
+    const targetNum = _digits(targetJid);
+    const targetIsLid = String(targetJid).endsWith('@lid');
+
+    let phone = null, source = null, tried = [];
+
+    if (!targetIsLid && _isValidPhone(targetNum)) {
+      // الرقم أصلاً ظاهر
+      phone = targetNum;
+      source = 'visible';
+    } else {
+      // نحاول نكشفه من LID
+      const res = await _resolvePhone(sock, targetNum, {
+        msgKey: m.key,
+        contextInfo: ctx,
+        quotedParticipant: quotedParticipant,
+        groupJid: from,
+        deep: true
+      }, h);
+      phone = res.phone;
+      source = res.source;
+      tried = res.tried || [];
+    }
+
+    const name = (h.nameOf && h.nameOf([targetNum, phone])) || '';
+
+    if (phone) {
+      const srcLabel = {
+        'visible': 'الرقم ظاهر أصلاً (بدون LID)',
+        'participantPn': 'من بيانات الرسالة (participantPn)',
+        'cache': 'من ذاكرة البوت (lidMap)',
+        'lidMapping.cache': 'من cache سيرفر واتساب',
+        'getPNForLID': 'من سيرفر واتساب (API)',
+        'onWhatsApp': 'من استعلام واتساب',
+        'groupMeta': 'من بيانات القروب',
+        'allGroups': 'من مسح القروبات'
+      }[source] || source || '';
+
+      const reply =
+        `🔍 *نتيجة الكشف*\n\n` +
+        `👤 الاسم: ${name || 'غير معروف'}\n` +
+        `📱 الرقم: +${phone}\n` +
+        `🆔 المعرف الداخلي (LID): ${targetNum}\n` +
+        `📍 المصدر: ${srcLabel}\n\n` +
+        `🔗 https://wa.me/${phone}`;
+
+      await sock.sendMessage(from, {
+        text: reply,
+        mentions: [targetJid + (String(targetJid).includes('@') ? '' : '@s.whatsapp.net')]
+      }, { quoted: m });
+    } else {
+      // ما قدرنا نكشف - نشرح بصراحة
+      const reply =
+        `🔍 *نتيجة الكشف*\n\n` +
+        `👤 الاسم: ${name || 'غير معروف'}\n` +
+        `🆔 المعرف الداخلي (LID): ${targetNum}\n\n` +
+        `⚠️ *ما قدرت أجيب الرقم*\n` +
+        `📌 السبب: الشخص مفعّل الخصوصية (رقمه مخفي عن البوت على مستوى واتساب)\n\n` +
+        `💡 *حلول بديلة:*\n` +
+        `1) احفظ جهة الاتصال من القروب - رقمه راح يظهر لك في تطبيق واتساب\n` +
+        `2) اضغط على منشن الشخص في رسالته - بطاقته راح تظهر لك\n` +
+        `3) رد على رسالته واطلب منه يرسل رقمه\n\n` +
+        `🔎 المصادر اللي جربتها: ${tried.join(' | ')}`;
+
+      await sock.sendMessage(from, {
+        text: reply,
+        mentions: [targetJid + (String(targetJid).includes('@') ? '' : '@s.whatsapp.net')]
+      }, { quoted: m });
+    }
+  } catch (e) {
+    console.error('kashf error:', e && e.message);
+  }
 }
 
-// ============ كشف تلقائي لجهات الاتصال ============
+// ===== كشف تلقائي عند جهة اتصال =====
 async function autoContactReveal(sock, m) {
-    try {
-        const chat = m.key.remoteJid;
-        if (!chat || !chat.endsWith('@g.us')) return false;
-        if (AUTO_REVEAL_GROUPS && !AUTO_REVEAL_GROUPS.includes(chat)) return false;
+  try {
+    if (!m || !m.message || !m.key) return;
+    const from = m.key.remoteJid;
+    if (!from || !from.endsWith('@g.us')) return;
 
-        const msg = m.message || {};
-        let vcards = [];
-        if (msg.contactMessage?.vcard) vcards.push(msg.contactMessage.vcard);
-        if (msg.contactsArrayMessage?.contacts) {
-            for (const c of msg.contactsArrayMessage.contacts) if (c.vcard) vcards.push(c.vcard);
-        }
-        if (!vcards.length) return false;
+    const sender = m.key.participant || m.key.remoteJid;
+    const senderPn = m.key.participantPn || m.key.participantAlt || '';
+    const senderNum = _digits(sender);
+    const pnNum = _digits(senderPn);
 
-        for (const vcard of vcards) {
-            const number = numberFromVcard(vcard);
-            if (!number) continue;
-
-            let name = 'غير معروف';
-            const nm = vcard.match(/FN:(.+)/);
-            if (nm) name = nm[1].trim();
-
-            let pfp = null;
-            try { pfp = await sock.profilePictureUrl(number + '@s.whatsapp.net', 'image'); } catch (e) {}
-
-            let info = '『 📇 كشف تلقائي لجهة الاتصال 』\n\n';
-            info += `👤 *الاسم:* ${name}\n`;
-            info += `📱 *الرقم:* +${number}\n`;
-            info += `🔗 *الرابط:* wa.me/${number}`;
-
-            if (pfp) {
-                await sock.sendMessage(chat, { image: { url: pfp }, caption: info }, { quoted: m });
-            } else {
-                await sock.sendMessage(chat, { text: info }, { quoted: m });
-            }
-        }
-        return true;
-    } catch (err) {
-        console.error('خطأ في autoContactReveal:', err);
-        return false;
+    if (String(sender).endsWith('@lid') && _isValidPhone(pnNum) && pnNum !== senderNum) {
+      try { _hooks.link(senderNum, pnNum); } catch (_) {}
     }
+  } catch (_) {}
 }
 
-module.exports = { kashfCommand, autoContactReveal, harvestLid, harvestGroupUpdate, resolveRealNumber };
+// ===== التقاط LID→PN من كل رسالة =====
+function harvestLid(sock, m) {
+  try {
+    if (!m || !m.key) return;
+    const k = m.key;
+    const who = k.participant || k.remoteJid;
+    const alt = k.participantPn || k.participantAlt || k.remoteJidAlt || '';
+    if (!who || !alt) return;
+
+    const wStr = String(who);
+    const aStr = String(alt);
+    const wNum = _digits(wStr);
+    const aNum = _digits(aStr);
+    if (!wNum || !aNum || wNum === aNum) return;
+
+    // لو واحد @lid والثاني @s.whatsapp.net
+    if (wStr.endsWith('@lid') && aStr.endsWith('@s.whatsapp.net')) {
+      try { _hooks.link(wNum, aNum); } catch (_) {}
+    } else if (aStr.endsWith('@lid') && wStr.endsWith('@s.whatsapp.net')) {
+      try { _hooks.link(aNum, wNum); } catch (_) {}
+    }
+  } catch (_) {}
+}
+
+// ===== التقاط LID→PN من تحديثات القروبات =====
+function harvestGroupUpdate(u) {
+  try {
+    if (!u || !u.participants) return;
+    for (const p of u.participants) {
+      if (typeof p !== 'object' || !p) continue;
+      const pnStr = p.phoneNumber || '';
+      if (!pnStr) continue;
+      const pnNum = _digits(pnStr);
+      if (!_isValidPhone(pnNum)) continue;
+
+      if (p.lid) {
+        const lidNum = _digits(p.lid);
+        if (lidNum && lidNum !== pnNum) {
+          try { _hooks.link(lidNum, pnNum); } catch (_) {}
+        }
+      }
+      if (p.id && String(p.id).endsWith('@lid')) {
+        const lidNum = _digits(p.id);
+        if (lidNum && lidNum !== pnNum) {
+          try { _hooks.link(lidNum, pnNum); } catch (_) {}
+        }
+      }
+    }
+  } catch (_) {}
+}
+
+module.exports = {
+  kashfCommand,
+  autoContactReveal,
+  harvestLid,
+  harvestGroupUpdate,
+  setHooks
+};
