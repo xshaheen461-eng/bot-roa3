@@ -20,7 +20,8 @@ function probe(file) {
   return new Promise((res) => execFile(FFMPEG, ['-hide_banner', '-i', file], { timeout: 30000 }, (e, so, se) => {
     const s = String(se || '');
     const m = s.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
-    res({ hasAudio: /Stream #[^\n]*Audio:/.test(s), duration: m ? (+m[1] * 3600 + +m[2] * 60 + +m[3]) : 0 });
+    const f = s.match(/,\s*(\d+(?:\.\d+)?)\s*fps/);
+    res({ hasAudio: /Stream #[^\n]*Audio:/.test(s), duration: m ? (+m[1] * 3600 + +m[2] * 60 + +m[3]) : 0, fps: f ? +f[1] : 0 });
   }));
 }
 
@@ -62,35 +63,45 @@ async function toOpus(input, out, maxSec) {
   } finally { try { fs.unlinkSync(mid); } catch (e) {} }
 }
 
-async function toAnimWebp(input, out, { loopImage, seconds, cover }) {
-  const pre = loopImage ? ['-loop', '1', '-t', String(seconds), '-i', input] : ['-t', '10', '-i', input];
-  const fit = cover
-    ? 'scale=512:512:flags=lanczos:force_original_aspect_ratio=increase,crop=512:512,format=rgba' // format=rgba يصلح تشوه الألوان (BT.709 → BT.601)
-    : 'scale=512:512:flags=lanczos:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000';
-  // نحافظ على الفريمات قدر الإمكان ونخفّض الجودة أولاً، وإذا كانت المحاولة بطيئة أو فشلت ننتقل لعدد فريمات أقل
+async function toAnimWebp(input, out, { loopImage, seconds, cover, maxSeconds }) {
+  // الفيديو يتحوّل كامل (بدون حد 10 ثواني). maxSeconds اختياري: 0 = كل الفيديو
+  const pre = loopImage
+    ? ['-loop', '1', '-t', String(seconds), '-i', input]
+    : [...(maxSeconds > 0 ? ['-t', String(maxSeconds)] : []), '-i', input];
+  const info = loopImage ? { duration: seconds, fps: 0 } : await probe(input);
+  const dur = loopImage ? seconds : (maxSeconds > 0 && info.duration ? Math.min(info.duration, maxSeconds) : (info.duration || 0));
+  const fitFor = (px) => cover
+    ? `scale=${px}:${px}:flags=lanczos:force_original_aspect_ratio=increase,crop=${px}:${px},format=rgba` // format=rgba يصلح تشوه الألوان (BT.709 → BT.601)
+    : `scale=${px}:${px}:flags=lanczos:force_original_aspect_ratio=decrease,format=rgba,pad=${px}:${px}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
   // نبدأ بأعلى جودة، ولو الحجم تعدّى الحد نقفز مباشرة لخطوة مناسبة (حسب نسبة الحجم) بدل ما نجرب كل الخطوات
+  // المقاطع الطويلة (فوق 10 ثواني) تحصل خطوات اضافية بدقة اقل (384 / 320 / 256) عشان تدخل في حجم واتساب
   const LIMIT = 900000;
-  const tries = [[15, 78], [15, 68], [15, 58], [15, 50], [12, 55], [12, 45], [10, 48], [10, 38], [8, 38], [8, 30], [6, 30], [6, 22]];
+  const base = [[15, 78, 512], [15, 68, 512], [15, 58, 512], [15, 50, 512], [12, 55, 512], [12, 45, 512], [10, 48, 512], [10, 38, 512], [8, 38, 512], [8, 30, 512], [6, 30, 512], [6, 22, 512]];
+  const extra = [[8, 30, 384], [6, 30, 384], [6, 22, 384], [5, 25, 320], [5, 18, 320], [4, 20, 256], [4, 12, 256]];
+  let tries = dur > 10 ? base.concat(extra) : base;
+  // ما نرفع الفريمات فوق فريمات الفيديو الاصلي (التكرار يكبّر الحجم بدون فايدة)
+  if (info.fps) { const cap = Math.max(4, Math.round(info.fps)); tries = tries.map(([f, q, p]) => [Math.min(f, cap), q, p]); }
+  const seen = new Set(); tries = tries.filter((t) => { const k = t.join('/'); if (seen.has(k)) return false; seen.add(k); return true; });
   const qf = (q) => (q >= 85 ? 1.5 : q >= 74 ? 1 : q >= 63 ? 0.84 : q >= 52 ? 0.73 : q >= 45 ? 0.65 : q >= 38 ? 0.58 : q >= 30 ? 0.5 : 0.45);
   let lastErr = null, slowFps = 999, ref = null;
   for (let i = 0; i < tries.length; i++) {
-    const [fps, q] = tries[i];
-    if (fps >= slowFps && i < tries.length - 1) continue;
+    const [fps, q, px] = tries[i];
+    if (fps >= slowFps && px >= (ref ? ref.px : 0) && i < tries.length - 1) continue;
     if (ref && i < tries.length - 1) {
-      const est = ref.size * (fps / ref.fps) * (qf(q) / qf(ref.q));
+      const est = ref.size * (fps / ref.fps) * (qf(q) / qf(ref.q)) * Math.pow(px / ref.px, 2);
       if (est > LIMIT * 1.2) continue;
     }
     const t0 = Date.now();
     try {
-      await run(['-y', '-v', 'error', ...pre, '-an', '-vf', `fps=${fps},${fit}`, '-c:v', 'libwebp_anim', '-loop', '0', '-q:v', String(q), '-compression_level', '4', out]);
+      await run(['-y', '-v', 'error', ...pre, '-an', '-vf', `fps=${fps},${fitFor(px)}`, '-c:v', 'libwebp_anim', '-loop', '0', '-q:v', String(q), '-compression_level', '4', out]);
       const b = fs.readFileSync(out);
       if (b.length <= LIMIT) return b;
-      ref = { size: b.length, fps, q };
+      ref = { size: b.length, fps, q, px };
       if (Date.now() - t0 > 50000) slowFps = fps;
     } catch (e) { lastErr = e; if (/مهلة/.test(e.message)) slowFps = fps; }
   }
   if (lastErr) throw lastErr;
-  throw new Error('حجم الملصق كبير حتى بأقل جودة (الفيديو كله حركة وتفاصيل، جرّب مقطع أقصر أو أهدأ)');
+  throw new Error('حجم الملصق كبير حتى بأقل جودة (الفيديو طويل وكله حركة وتفاصيل، جرّب مقطع أقصر أو أهدأ)');
 }
 
 
@@ -135,18 +146,26 @@ async function sendSoundSticker(sock, jid, opts) {
   const input = opts.filePath;
   const audioSrc = opts.audioPath || (opts.useVideoAudio ? input : null);
   if (!audioSrc) throw new Error('ما فيه مصدر صوت');
-  if (!(await probe(audioSrc)).hasAudio) throw new Error('الملف ما فيه صوت');
+  const hasAudio = (await probe(audioSrc)).hasAudio;
+  const inExt = path.extname(input).toLowerCase();
+  // فيديو بدون صوت: نرسله ملصق متحرك عادي بطول الفيديو كامل بدل ما نرمي خطأ
+  if (!hasAudio && !(opts.useVideoAudio && !opts.audioPath && inExt !== '.webp' && !['.jpg', '.jpeg', '.png'].includes(inExt))) throw new Error('الملف ما فيه صوت');
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'snd-'));
   try {
     const ogg = path.join(dir, 'a.ogg'), webpPath = path.join(dir, 's.webp');
-    const maxSec = opts.maxSeconds > 0 ? Math.min(opts.maxSeconds, 900) : 10; // الافتراضي 10 ثواني، ومع maxSeconds يطلع بطول الصوت
+    const maxSec = opts.maxSeconds > 0 ? Math.min(opts.maxSeconds, 900) : 900; // بدون حد 10 ثواني: يطلع بطول الفيديو/الصوت كامل (سقف أمان 15 دقيقة)
+    const ext = inExt;
+    if (!hasAudio) {
+      const wsil = addStickerExif(await toAnimWebp(input, webpPath, { loopImage: false, seconds: 0, cover: opts.fit === 'cover', maxSeconds: maxSec }), opts.packName, opts.publisher);
+      await sock.sendMessage(jid, { sticker: wsil });
+      return;
+    }
     await toOpus(audioSrc, ogg, maxSec);
     const seconds = Math.max(1, Math.min(maxSec, Math.round((await probe(ogg)).duration) || 10));
-    const ext = path.extname(input).toLowerCase();
     let webp;
     if (ext === '.webp') webp = fs.readFileSync(input);
-    else webp = await toAnimWebp(input, webpPath, { loopImage: ['.jpg', '.jpeg', '.png'].includes(ext), seconds: Math.min(seconds, 4), cover: opts.fit === 'cover' });
+    else webp = await toAnimWebp(input, webpPath, { loopImage: ['.jpg', '.jpeg', '.png'].includes(ext), seconds: Math.min(seconds, 4), cover: opts.fit === 'cover', maxSeconds: maxSec });
 
     if (opts.packName || opts.publisher) webp = addStickerExif(webp, opts.packName, opts.publisher);
     const up = { upload: sock.waUploadToServer };
@@ -160,4 +179,4 @@ async function sendSoundSticker(sock, jid, opts) {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
-module.exports = { installSoundStickerCodec, sendSoundSticker, addStickerExif };
+module.exports = { installSoundStickerCodec, sendSoundSticker, addStickerExif, toAnimWebp };
