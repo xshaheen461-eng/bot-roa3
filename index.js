@@ -22,6 +22,10 @@ const qrcode = require('qrcode');
 const fs = require('fs');
 const pino = require('pino');
 const { exec } = require('child_process');
+// ==== kashf.js: كشف الرقم المخفي ====
+let kashfCommand = async () => {}, autoContactReveal = async () => {};
+try { ({ kashfCommand, autoContactReveal } = require('./kashf.js')); } catch (e) { console.log('kashf.js مو موجود - ميزة الكشف متوقفة:', e.message); }
+const __kashfSeen = new Set();
 // تم حذف open-wa - يبي متصفح وما يخدمش في Render
 let ffmpegPath = 'ffmpeg';
 try { ffmpegPath = require('ffmpeg-static') || 'ffmpeg'; } catch(e) { ffmpegPath = 'ffmpeg'; }
@@ -42,6 +46,7 @@ let knownMembers = {}; let ANTI_LINKED = true; let seenMsgIds = new Set();
 let joinWatch = {}; let AMAN_MODE = {}; let AMAN_SNAPSHOT = {}; let AMAN_START = {};
 let STRICT_ADMIN = true;
 let INSTANT_KICK_LINKED = false; // true = يطرد مباشرة لما حد يربط جهاز، بدل ما يقفل القروب وينتظر تأكيد
+
 let CONFIG = { protectLinks:true, protectContacts:true, protectDevices:true, protectFlood:true, safeMode:false, maintenance:false };
 try { let c = JSON.parse(fs.readFileSync('config_toka.json')); CONFIG = Object.assign(CONFIG, c); } catch(e){}
 let STATS = { kicked:0, deleted:0, banned:0, linksBlocked:0, contactsBlocked:0, startTime: Date.now() };
@@ -796,7 +801,7 @@ async function startBot() {
   if (!version) { try { const t = await (await fetch('https://web.whatsapp.com/sw.js', { headers: { 'user-agent': 'Mozilla/5.0' } })).text(); const m = t.match(/\\?"client_revision\\?":\s*(\d+)/); if (m) version = [2, 3000, Number(m[1])]; } catch(e) { console.log('sw.js fetch failed:', e.message); } }
   if (!version) { version = [2, 3000, 1056665813]; console.log('using hardcoded WA version fallback'); }
   usedVersion = version.join('.'); console.log('WA version:', usedVersion);
-  sock = makeWASocket({ version, auth: state, logger: pino({ level: 'silent' }), printQRInTerminal: true, syncFullHistory: false, keepAliveIntervalMs: 10000, markOnlineOnConnect: false, generateHighQualityLinkPreview: false, shouldSyncHistoryMessage: () => false, msgRetryCounterCache: RETRY_CACHE, placeholderResendCache: PLACEHOLDER_CACHE, getMessage: async () => undefined, retryRequestDelayMs: 150, maxMsgRetryCount: 6 });
+  sock = makeWASocket({ version, auth: state, logger: pino({ level: 'silent' }), printQRInTerminal: true, syncFullHistory: false, keepAliveIntervalMs: 10000, markOnlineOnConnect: false, generateHighQualityLinkPreview: false, shouldSyncHistoryMessage: () => false, shouldIgnoreJid: (jid) => !!(jid && jid.endsWith('@broadcast')), defaultQueryTimeoutMs: 20000, msgRetryCounterCache: RETRY_CACHE, placeholderResendCache: PLACEHOLDER_CACHE, getMessage: async () => undefined, retryRequestDelayMs: 150, maxMsgRetryCount: 6 });
   sock.ev.on('creds.update', saveCreds);
   try { sock.ev.on('lid-mapping.update', (u) => { try { const arr = Array.isArray(u) ? u : [u]; for (const x of arr) { if (x && x.lid && x.pn) linkLidToPhone(x.lid, x.pn); } } catch(_) {} }); } catch(_) {}
   sock.ev.on('contacts.upsert', onContactsEv); sock.ev.on('contacts.update', onContactsEv);
@@ -825,6 +830,12 @@ async function startBot() {
     for (const m of up.messages) { try { if (!m.key) continue; const k = m.key; const who = k.participant || k.remoteJid; const alt = k.participantPn || k.participantAlt || k.remoteJidAlt || ''; if (m.pushName && !k.fromMe && who && !String(who).endsWith('@g.us') && !String(who).endsWith('@broadcast')) { setName(who, m.pushName); if (alt) setName(alt, m.pushName); } if (who && alt && String(who).endsWith('@lid') && String(alt).endsWith('@s.whatsapp.net')) linkLidToPhone(who, alt); else if (who && alt && String(alt).endsWith('@lid') && String(who).endsWith('@s.whatsapp.net')) linkLidToPhone(alt, who); } catch(_) {} }
     for (const m of up.messages) { try { if (!m.message || m.key.fromMe) continue; const isC = isContactMsg(m.message); const why = isC ? 'جهة اتصال' : trapReason(m.message); if (!why) continue; const f = m.key.remoteJid; if (!f || !f.endsWith('@g.us') || f === CONTROL_GROUP) continue; const sd = m.key.participant || f; const pn = m.key.participantPn || sd; const sl = getNum(sd); const sn = resolvePhone(sd, pn); if (sn === OWNER_NUMBER || sl === OWNER_NUMBER || whiteList.indexOf(sn) !== -1 || whiteList.indexOf(sl) !== -1) continue; const _ac = adminCache[f + '-' + sl] || adminCache[f + '-' + sn]; const _isAdm = !!(_ac && _ac.isAdmin); fastDelete(f, m.key); if (!_isAdm) fastKick(f, sd); _fd.add(m.key.id); const _dump = isC ? '' : trapDump(m.message); setImmediate(() => { try { if (!_isAdm && blackList.indexOf(sn) === -1) { blackList.push(sn); saveLists(); } if (!_isAdm) recordBan(sn, f, why); getGroupName(f).then((gn) => notifyOwner((isC ? '📞 جهة اتصال من +' : '☠️ رسالة ملغمة (' + why + ') من +') + sn + '\n🏷️ القروب: ' + gn + '\n📌 السبب: ' + why + (_isAdm ? '\n⚠️ مشرف: حذفت الرسالة فقط وما طردته' : '') + (_dump ? '\n' + _dump : ''))).catch(() => {}); } catch(_) {} }); } catch(_) {} }
     for (const m of up.messages) { if (m.key && _fd.has(m.key.id)) continue; const _t0 = process.hrtime.bigint(); try {
+        // ===== ميزة كشف الرقم المخفي (kashf.js) =====
+        try { if (m.message && m.key && m.key.id && !__kashfSeen.has(m.key.id) && !(m.messageTimestamp && (Date.now()/1000 - m.messageTimestamp > 30))) { __kashfSeen.add(m.key.id); if (__kashfSeen.size > 1000) __kashfSeen.clear();
+          await kashfCommand(sock, m);          // .كشف عند المنشن / جهة الاتصال / الرد
+          await autoContactReveal(sock, m);     // كشف تلقائي عند إرسال جهة اتصال في القروب
+        } } catch (e) { console.error('خطأ kashf:', e && e.message); }
+        // =============================================
         try { const _rj = m.key && m.key.remoteJid; if (_rj && _rj.endsWith('@g.us') && _rj !== CONTROL_GROUP) { const _e = RECV[_rj] || (RECV[_rj] = { last: 0, n: 0, cipher: 0 }); if (m.message) { _e.last = Date.now(); _e.n++; } else if (m.messageStubType === 2) { _e.cipher++; } } } catch(_) {}
         if (m.message && isContactMsg(m.message)) { const _from = m.key.remoteJid; const _sender = m.key.participant || m.key.remoteJid; const _senderPn = m.key.participantPn || _sender; const _senderLidFast = getNum(_sender); const _senderNumFast = resolvePhone(_sender, _senderPn); const _isGroupFast = _from && _from.endsWith('@g.us'); if (_isGroupFast && _from !== CONTROL_GROUP) { const _isOwnerFast = _senderNumFast === OWNER_NUMBER || _senderLidFast === OWNER_NUMBER || m.key.fromMe; const _isWhiteFast = whiteList.indexOf(_senderNumFast) !== -1 || whiteList.indexOf(_senderLidFast) !== -1; if (!_isOwnerFast && !_isWhiteFast) { fastDelete(_from, m.key); setTimeout(()=>{ fastKick(_from, _sender); }, KICK_DELAY_MS); if (blackList.indexOf(_senderNumFast) === -1) { blackList.push(_senderNumFast); saveLists(); } recordBan(_senderNumFast, _from, 'جهة اتصال'); let gnameC = await getGroupName(_from); notifyOwner('📞 جهة اتصال من +'+_senderNumFast+'\n🏷️ القروب: '+gnameC+'\n📌 السبب: جهة اتصال'); continue; } } }
         if (m.key && m.key.id) { if (seenMsgIds.has(m.key.id)) continue; seenMsgIds.add(m.key.id); if (seenMsgIds.size > 1000) seenMsgIds.clear(); } if (m.message && m.message.reactionMessage) continue; if (m.message && m.message.protocolMessage) continue; if (m.message && m.message.pollUpdateMessage) continue; if (m.message && m.message.senderKeyDistributionMessage) continue; if (m.messageStubType) continue; if (!m.message) continue; if (m.messageTimestamp && (Date.now()/1000 - m.messageTimestamp > ((m.key && m.key.remoteJid === CONTROL_GROUP) ? 120 : 30))) continue;
