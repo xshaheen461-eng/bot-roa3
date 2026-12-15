@@ -73,14 +73,14 @@ async function toAnimWebp(input, out, { loopImage, seconds, cover, maxSeconds })
   const fitFor = (px) => cover
     ? `scale=${px}:${px}:flags=lanczos:force_original_aspect_ratio=increase,crop=${px}:${px},format=rgba` // format=rgba يصلح تشوه الألوان (BT.709 → BT.601)
     : `scale=${px}:${px}:flags=lanczos:force_original_aspect_ratio=decrease,format=rgba,pad=${px}:${px}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
-  // نبدأ بأعلى جودة، ولو الحجم تعدّى الحد نقفز مباشرة لخطوة مناسبة (حسب نسبة الحجم) بدل ما نجرب كل الخطوات
-  // المقاطع الطويلة (فوق 10 ثواني) تحصل خطوات اضافية بدقة اقل (384 / 320 / 256) عشان تدخل في حجم واتساب
+  // لو الحجم تعدّى الحد نقفز مباشرة لخطوة مناسبة (حسب نسبة الحجم) بدل ما نجرب كل الخطوات
   const LIMIT = 900000;
-  const base = [[15, 78, 512], [15, 68, 512], [15, 58, 512], [15, 50, 512], [12, 55, 512], [12, 45, 512], [10, 48, 512], [10, 38, 512], [8, 38, 512], [8, 30, 512], [6, 30, 512], [6, 22, 512]];
-  const extra = [[8, 30, 384], [6, 30, 384], [6, 22, 384], [5, 25, 320], [5, 18, 320], [4, 20, 256], [4, 12, 256]];
-  let tries = dur > 10 ? base.concat(extra) : base;
-  // ما نرفع الفريمات فوق فريمات الفيديو الاصلي (التكرار يكبّر الحجم بدون فايدة)
-  if (info.fps) { const cap = Math.max(4, Math.round(info.fps)); tries = tries.map(([f, q, p]) => [Math.min(f, cap), q, p]); }
+  // الأولوية: نفس فريمات الفيديو الاصلي. اذا الحجم كبير نخفّض الجودة ثم الدقة اولاً، والفريمات آخر حل
+  const srcFps = Math.min(30, info.fps || 15);
+  const steps = [[512, 78], [512, 66], [512, 54], [512, 44], [512, 34], [384, 52], [384, 40], [384, 30], [320, 36], [320, 26], [256, 32], [256, 22]];
+  const tiers = [1, 0.8, 0.65, 0.5].map((k) => Math.max(5, Math.round(srcFps * k * 100) / 100));
+  let tries = [];
+  for (const f of tiers) for (const [p, q] of steps) tries.push([f, q, p]);
   const seen = new Set(); tries = tries.filter((t) => { const k = t.join('/'); if (seen.has(k)) return false; seen.add(k); return true; });
   const qf = (q) => (q >= 85 ? 1.5 : q >= 74 ? 1 : q >= 63 ? 0.84 : q >= 52 ? 0.73 : q >= 45 ? 0.65 : q >= 38 ? 0.58 : q >= 30 ? 0.5 : 0.45);
   let lastErr = null, slowFps = 999, ref = null;
