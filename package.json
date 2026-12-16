@@ -1,13 +1,11 @@
 {
-  "name": "bot-roa3-v35",
-  "version": "35.0.0",
+  "name": "bot-roa3-v34",
+  "version": "34.0.0",
   "main": "index.js",
   "scripts": { "start": "node index.js" },
   "engines": { "node": ">=20.0.0" },
   "dependencies": {
     "@whiskeysockets/baileys": "7.0.0-rc14",
-    "baileys-antiban": "^4.10.0",
-    "lidsync": "^5.0.4",
     "@ffprobe-installer/ffprobe": "^2.1.2",
     "express": "^4.19.2",
     "qrcode": "^1.5.4",
