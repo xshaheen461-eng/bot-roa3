@@ -67,15 +67,43 @@ function installSoundStickerDecoder(proto) {
         }
       }
     } catch (e) {}
+    try {
+      if (buf && msg && (msg.stickerMessage || msg.audioStickerMessage)) {
+        Object.defineProperty(msg, '__raw', { value: Buffer.from(buf.subarray(start, end)), enumerable: false, configurable: true });
+      }
+    } catch (e) {}
     return msg;
   };
   M.__soundStickerDecodePatched = true;
   return true;
 }
 
+let _PROTO = null;
+// يدور في كل مستويات الرسالة الخام على رسالة صوت (AudioMessage) سليمة: mimetype صوتي + mediaKey + directPath
+function findAudioMessage(raw, depth) {
+  depth = depth || 0;
+  try {
+    const M = _PROTO && _PROTO.Message; if (!M || !raw || depth > 5) return null;
+    for (const fl of _fields(raw, 0, raw.length)) {
+      const sub = raw.subarray(fl.s, fl.e); if (sub.length < 20) continue;
+      try {
+        const a = M.AudioMessage.decode(sub);
+        if (a && a.mediaKey && a.mediaKey.length === 32 && a.directPath && /^audio\//.test(String(a.mimetype || ''))) return a;
+      } catch (e) {}
+      const deeper = findAudioMessage(sub, depth + 1); if (deeper) return deeper;
+    }
+  } catch (e) {}
+  return null;
+}
+function describeRaw(raw, depth) {
+  depth = depth || 0; if (!raw || depth > 3) return '';
+  try { return _fields(raw, 0, raw.length).map((f) => f.f + '(' + (f.e - f.s) + ')' + (depth < 3 && (f.e - f.s) > 20 ? '{' + describeRaw(raw.subarray(f.s, f.e), depth + 1) + '}' : '')).join(','); } catch (e) { return ''; }
+}
+
 function installSoundStickerCodec(proto) {
   const M = proto && proto.Message;
   if (!M) return false;
+  _PROTO = proto;
   try { installSoundStickerDecoder(proto); } catch (e) {}
   if (!M.__soundStickerPatched) {
     const encM = M.encode, encS = M.StickerMessage.encode;
@@ -240,4 +268,4 @@ async function sendSoundSticker(sock, jid, opts) {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
-module.exports = { installSoundStickerCodec, installSoundStickerDecoder, sendSoundSticker, addStickerExif, toAnimWebp };
+module.exports = { findAudioMessage, describeRaw, installSoundStickerCodec, installSoundStickerDecoder, sendSoundSticker, addStickerExif, toAnimWebp };
