@@ -98,6 +98,14 @@ function installSoundStickerDecoder(proto) {
       C.__qrawPatched = true;
     }
   } catch (e) {}
+  try {
+    const SM = M.StickerMessage;
+    if (SM && !SM.__rawCtxPatched) {
+      const encS = SM.encode;
+      SM.encode = function (m, w) { const wr = encS.call(this, m, w); try { if (m && m.__rawContext && !m.contextInfo) wr.uint32(138).bytes(m.__rawContext); } catch (e) {} return wr; };
+      SM.__rawCtxPatched = true;
+    }
+  } catch (e) {}
   M.__soundStickerDecodePatched = true;
   return true;
 }
@@ -121,9 +129,38 @@ function findAudioMessage(raw, depth) {
   } catch (e) {}
   return null;
 }
+function _strictFields(b) { // يرجّع الحقول فقط اذا الرسالة بروتوبف سليمة تماما
+  const out = []; let p = 0;
+  try {
+    while (p < b.length) {
+      let t; [t, p] = _rv(b, p); const f = Math.floor(t / 8), w = t % 8; if (f < 1 || f > 5000) return null;
+      if (w === 0) { [, p] = _rv(b, p); out.push({ f, v: 1 }); } else if (w === 1) { p += 8; out.push({ f, v: 1 }); } else if (w === 5) { p += 4; out.push({ f, v: 1 }); }
+      else if (w === 2) { let l; [l, p] = _rv(b, p); if (p + l > b.length) return null; out.push({ f, s: p, e: p + l }); p += l; } else return null;
+    }
+  } catch (e) { return null; }
+  return p === b.length ? out : null;
+}
 function describeRaw(raw, depth) {
-  depth = depth || 0; if (!raw || depth > 3) return '';
-  try { return _fields(raw, 0, raw.length).map((f) => f.f + '(' + (f.e - f.s) + ')' + (depth < 3 && (f.e - f.s) > 20 ? '{' + describeRaw(raw.subarray(f.s, f.e), depth + 1) + '}' : '')).join(','); } catch (e) { return ''; }
+  depth = depth || 0; if (!raw || depth > 4) return '';
+  const fl = _strictFields(raw); if (!fl) return '';
+  return fl.map((f) => {
+    if (f.s === undefined) return f.f + ':n';
+    const sub = raw.subarray(f.s, f.e); const inner = (sub.length > 2 && _strictFields(sub)) ? describeRaw(sub, depth + 1) : '';
+    return f.f + '(' + (f.e - f.s) + ')' + (inner ? '{' + inner + '}' : '');
+  }).join(',');
+}
+// contextInfo الخام (حقل 17) داخل ملصق (حقل 26) من الرسالة المقتبسة الخام
+function getStickerContextRaw(raw) {
+  try {
+    for (const f of _fields(raw, 0, raw.length)) if (f.f === 26) {
+      const st = raw.subarray(f.s, f.e);
+      for (const g of _fields(st, 0, st.length)) if (g.f === 17) return Buffer.from(st.subarray(g.s, g.e));
+    }
+  } catch (e) {}
+  return null;
+}
+function webpChunks(buf) {
+  try { let pos = 12; const o = []; while (pos + 8 <= buf.length) { const n = buf.toString('ascii', pos, pos + 4), z = buf.readUInt32LE(pos + 4); o.push(n.trim() + ':' + z); pos += 8 + z + (z % 2); } return o.join(' '); } catch (e) { return '?'; }
 }
 
 function installSoundStickerCodec(proto) {
@@ -294,4 +331,14 @@ async function sendSoundSticker(sock, jid, opts) {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
-module.exports = { getQuotedRaw, findAudioMessage, describeRaw, installSoundStickerCodec, installSoundStickerDecoder, sendSoundSticker, addStickerExif, toAnimWebp };
+async function sendStickerKeepCtx(sock, jid, webp, ctxRaw) {
+  const B = await import('@whiskeysockets/baileys'); const d = B.default; const pick = (n) => B[n] || (d && d[n]);
+  const proto = pick('proto'), prepare = pick('prepareWAMessageMedia'), genId = pick('generateMessageIDV2');
+  installSoundStickerCodec(proto);
+  const { stickerMessage } = await prepare({ sticker: webp }, { upload: sock.waUploadToServer });
+  stickerMessage.isAnimated = webp.includes(Buffer.from('ANIM'));
+  if (ctxRaw) Object.defineProperty(stickerMessage, '__rawContext', { value: ctxRaw, enumerable: false, configurable: true });
+  await sock.relayMessage(jid, { stickerMessage }, { messageId: genId(sock.user.id) });
+}
+
+module.exports = { sendStickerKeepCtx, getStickerContextRaw, webpChunks, getQuotedRaw, findAudioMessage, describeRaw, installSoundStickerCodec, installSoundStickerDecoder, sendSoundSticker, addStickerExif, toAnimWebp };
