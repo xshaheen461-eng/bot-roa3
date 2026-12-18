@@ -74,11 +74,37 @@ function installSoundStickerDecoder(proto) {
     } catch (e) {}
     return msg;
   };
+  try {
+    const C = proto.ContextInfo;
+    if (C && !C.__qrawPatched) {
+      const decC = C.decode;
+      C.decode = function (r, l) {
+        let buf = null, start = 0, end = 0;
+        try {
+          if (r && r.buf && typeof r.pos === 'number') { buf = r.buf; start = r.pos; end = l === undefined ? r.len : r.pos + l; }
+          else if (r && r.length !== undefined) { buf = r; start = 0; end = l === undefined ? r.length : l; }
+        } catch (e) { buf = null; }
+        const ci = decC.apply(this, arguments);
+        try {
+          if (buf && ci && ci.stanzaId && ci.quotedMessage) {
+            for (const f of _fields(buf, start, end)) if (f.f === 3) {
+              QRAW.set(ci.stanzaId, Buffer.from(buf.subarray(f.s, f.e)));
+              if (QRAW.size > 500) QRAW.delete(QRAW.keys().next().value);
+            }
+          }
+        } catch (e) {}
+        return ci;
+      };
+      C.__qrawPatched = true;
+    }
+  } catch (e) {}
   M.__soundStickerDecodePatched = true;
   return true;
 }
 
 let _PROTO = null;
+const QRAW = new Map();
+function getQuotedRaw(id) { return id ? (QRAW.get(id) || null) : null; }
 // يدور في كل مستويات الرسالة الخام على رسالة صوت (AudioMessage) سليمة: mimetype صوتي + mediaKey + directPath
 function findAudioMessage(raw, depth) {
   depth = depth || 0;
@@ -268,4 +294,4 @@ async function sendSoundSticker(sock, jid, opts) {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
-module.exports = { findAudioMessage, describeRaw, installSoundStickerCodec, installSoundStickerDecoder, sendSoundSticker, addStickerExif, toAnimWebp };
+module.exports = { getQuotedRaw, findAudioMessage, describeRaw, installSoundStickerCodec, installSoundStickerDecoder, sendSoundSticker, addStickerExif, toAnimWebp };
