@@ -63,8 +63,20 @@ function installSoundStickerDecoder(proto) {
               }
             }
             msg.audioStickerMessage = { message: inner };
+            try {
+              const sm0 = inner && inner.stickerMessage;
+              if (sm0 && sm0.fileSha256 && sm0.fileSha256.length && sm0.audioMessage) {
+                AUDIO_BY_SHA.set(Buffer.from(sm0.fileSha256).toString('hex'), sm0.audioMessage);
+                if (AUDIO_BY_SHA.size > 400) AUDIO_BY_SHA.delete(AUDIO_BY_SHA.keys().next().value);
+              }
+            } catch (e) {}
           }
         }
+      }
+    } catch (e) {}
+    try {
+      if (buf && msg && !(r && r.buf) && Object.keys(msg).length === 0 && end - start > 20) {
+        UNKNOWN_LOG.push(describeRaw(Buffer.from(buf.subarray(start, end))).slice(0, 400)); if (UNKNOWN_LOG.length > 6) UNKNOWN_LOG.shift();
       }
     } catch (e) {}
     try {
@@ -112,6 +124,10 @@ function installSoundStickerDecoder(proto) {
 
 let _PROTO = null;
 const QRAW = new Map();
+const AUDIO_BY_SHA = new Map();
+const UNKNOWN_LOG = [];
+function getAudioBySha(sha) { try { return sha && sha.length ? (AUDIO_BY_SHA.get(Buffer.from(sha).toString('hex')) || null) : null; } catch (e) { return null; } }
+function getUnknownLog() { return UNKNOWN_LOG.slice(); }
 function getQuotedRaw(id) { return id ? (QRAW.get(id) || null) : null; }
 // يدور في كل مستويات الرسالة الخام على رسالة صوت (AudioMessage) سليمة: mimetype صوتي + mediaKey + directPath
 function findAudioMessage(raw, depth) {
@@ -257,10 +273,24 @@ async function toAnimWebp(input, out, { loopImage, seconds, cover, maxSeconds })
 
 
 // ===== حقوق الملصق: كتابة اسم الحزمة والناشر داخل EXIF =====
+function readExifJson(webp) {
+  try {
+    let pos = 12;
+    while (pos + 8 <= webp.length) {
+      const name = webp.toString('ascii', pos, pos + 4), size = webp.readUInt32LE(pos + 4);
+      if (name === 'EXIF') { const d = webp.slice(pos + 8, pos + 8 + size); let i = d.indexOf(Buffer.from('{"')); if (i < 0) i = d.indexOf(0x7b, 22); return i >= 0 ? d.slice(i).toString('utf8') : null; }
+      pos += 8 + size + (size % 2);
+    }
+  } catch (e) {}
+  return null;
+}
 function addStickerExif(webp, packName, publisher) {
   try {
     if (!Buffer.isBuffer(webp) || webp.length < 20 || webp.toString('ascii', 0, 4) !== 'RIFF' || webp.toString('ascii', 8, 12) !== 'WEBP') return webp;
-    const json = Buffer.from(JSON.stringify({ 'sticker-pack-id': 'roa3.' + Date.now(), 'sticker-pack-name': packName || '', 'sticker-pack-publisher': publisher || '', emojis: [''] }), 'utf8');
+    let base = { emojis: [''] };
+    try { const oj = readExifJson(webp); if (oj) { const o = JSON.parse(oj); if (o && typeof o === 'object') base = o; } } catch (e) {}
+    base['sticker-pack-id'] = 'roa3.' + Date.now(); base['sticker-pack-name'] = packName || ''; base['sticker-pack-publisher'] = publisher || '';
+    const json = Buffer.from(JSON.stringify(base), 'utf8');
     const head = Buffer.from([0x49,0x49,0x2A,0x00,0x08,0x00,0x00,0x00,0x01,0x00,0x41,0x57,0x07,0x00,0x00,0x00,0x00,0x00,0x16,0x00,0x00,0x00]);
     const exif = Buffer.concat([head, json]); exif.writeUInt32LE(json.length, 14);
     const chunk = (name, data) => { const h = Buffer.alloc(8); h.write(name, 0, 'ascii'); h.writeUInt32LE(data.length, 4); return Buffer.concat([h, data, data.length % 2 ? Buffer.alloc(1) : Buffer.alloc(0)]); };
@@ -341,4 +371,4 @@ async function sendStickerKeepCtx(sock, jid, webp, ctxRaw) {
   await sock.relayMessage(jid, { stickerMessage }, { messageId: genId(sock.user.id) });
 }
 
-module.exports = { sendStickerKeepCtx, getStickerContextRaw, webpChunks, getQuotedRaw, findAudioMessage, describeRaw, installSoundStickerCodec, installSoundStickerDecoder, sendSoundSticker, addStickerExif, toAnimWebp };
+module.exports = { getAudioBySha, getUnknownLog, readExifJson, sendStickerKeepCtx, getStickerContextRaw, webpChunks, getQuotedRaw, findAudioMessage, describeRaw, installSoundStickerCodec, installSoundStickerDecoder, sendSoundSticker, addStickerExif, toAnimWebp };
