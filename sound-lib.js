@@ -205,26 +205,43 @@ function installSoundStickerCodec(proto) {
   } catch (e) { return false; }
 }
 
-async function toOpus(input, out, maxSec) {
+// أعلى مستوى صوت بالملف (dB)، عشان ننبّه اذا المصدر صامت
+function maxVolume(file) {
+  return new Promise((res) => execFile(FFMPEG, ['-hide_banner', '-nostats', '-i', file, '-vn', '-af', 'volumedetect', '-f', 'null', '-'], { timeout: 60000, maxBuffer: 1 << 24 }, (e, so, se) => {
+    const m = String(se || '').match(/max_volume:\s*(-?[\d.]+) dB/);
+    res(m ? +m[1] : null);
+  }));
+}
+
+async function toOpus(input, out, maxSec, start) {
   const lim = maxSec > 0 ? ['-t', String(maxSec)] : [];
+  const ss = start > 0 ? ['-ss', String(start)] : [];
   if (maxSec > 10) { // صوت طويل: ترميز واحد سريع (بدل مرحلتين) عشان السيرفر ما يتأخر
-    await run(['-y', '-v', 'error', '-i', input, '-vn', ...lim, '-ac', '1', '-ar', '48000', '-c:a', 'libopus', '-b:a', '32k', '-compression_level', '5', out]);
+    await run(['-y', '-v', 'error', ...ss, '-i', input, '-vn', ...lim, '-ac', '1', '-ar', '48000', '-c:a', 'libopus', '-b:a', '32k', '-compression_level', '5', out]);
     return;
   }
   const mid = out + '.s1.ogg';
   try {
-    await run(['-y', '-v', 'error', '-i', input, '-vn', ...lim, '-c:a', 'libopus', '-b:a', '64k', mid]);
+    await run(['-y', '-v', 'error', ...ss, '-i', input, '-vn', ...lim, '-c:a', 'libopus', '-b:a', '64k', mid]);
     await run(['-y', '-v', 'error', '-i', mid, '-ac', '1', '-ar', '48000', '-c:a', 'libopus', '-b:a', '32k', out]);
   } finally { try { fs.unlinkSync(mid); } catch (e) {} }
 }
 
-async function toAnimWebp(input, out, { loopImage, seconds, cover, maxSeconds }) {
+function fitFilter(px, cover) {
+  return cover
+    ? `scale=${px}:${px}:flags=lanczos:force_original_aspect_ratio=increase,crop=${px}:${px},format=rgba`
+    : `scale=${px}:${px}:flags=lanczos:force_original_aspect_ratio=decrease,format=rgba,pad=${px}:${px}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
+}
+async function toAnimWebp(input, out, { loopImage, seconds, cover, maxSeconds, start, length }) {
   // الفيديو يتحوّل كامل (بدون حد 10 ثواني). maxSeconds اختياري: 0 = كل الفيديو
+  const st0 = start > 0 ? start : 0;
+  const lim0 = length > 0 ? length : (maxSeconds > 0 ? maxSeconds : 0);
   const pre = loopImage
     ? ['-loop', '1', '-t', String(seconds), '-i', input]
-    : [...(maxSeconds > 0 ? ['-t', String(maxSeconds)] : []), '-i', input];
+    : [...(st0 ? ['-ss', String(st0)] : []), ...(lim0 > 0 ? ['-t', String(lim0)] : []), '-i', input];
   const info = loopImage ? { duration: seconds, fps: 0 } : await probe(input);
-  const dur = loopImage ? seconds : (maxSeconds > 0 && info.duration ? Math.min(info.duration, maxSeconds) : (info.duration || 0));
+  const total0 = Math.max(0, (info.duration || 0) - st0);
+  const dur = loopImage ? seconds : (lim0 > 0 && total0 ? Math.min(total0, lim0) : total0);
   const fitFor = (px) => cover
     ? `scale=${px}:${px}:flags=lanczos:force_original_aspect_ratio=increase,crop=${px}:${px},format=rgba` // format=rgba يصلح تشوه الألوان (BT.709 → BT.601)
     : `scale=${px}:${px}:flags=lanczos:force_original_aspect_ratio=decrease,format=rgba,pad=${px}:${px}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
@@ -247,7 +264,7 @@ async function toAnimWebp(input, out, { loopImage, seconds, cover, maxSeconds })
   if (!loopImage && dur > 6) {
     const sl = 3, rf = Math.min(12, srcFps), rq = 40, rp = 384, smp = out + '.smp.webp';
     try {
-      await run(['-y', '-v', 'error', '-ss', String(Math.max(0, (dur - sl) / 2)), '-t', String(sl), '-i', input, '-an', '-vf', `fps=${rf},${fitFor(rp)}`, '-c:v', 'libwebp_anim', '-loop', '0', '-q:v', String(rq), '-compression_level', '4', smp]);
+      await run(['-y', '-v', 'error', '-ss', String(st0 + Math.max(0, (dur - sl) / 2)), '-t', String(sl), '-i', input, '-an', '-vf', `fps=${rf},${fitFor(rp)}`, '-c:v', 'libwebp_anim', '-loop', '0', '-q:v', String(rq), '-compression_level', '4', smp]);
       ref = { size: (fs.statSync(smp).size / sl) * dur, fps: rf, q: rq, px: rp, fromSample: true };
     } catch (e) {} finally { try { fs.unlinkSync(smp); } catch (e) {} }
   }
@@ -317,6 +334,24 @@ function addStickerExif(webp, packName, publisher) {
   } catch (e) { return webp; }
 }
 
+// تقدير كم ثانية تنحشر في ملصق واحد بجودة معقولة (384px / 12 فريم / جودة 38) من عينات في بداية ووسط ونهاية الفيديو
+async function planParts(input, total, srcFps, cover, tmpDir) {
+  const BUDGET = 820000, sl = 3, rf = Math.min(12, srcFps || 12);
+  let worst = 0;
+  for (const frac of [0.12, 0.5, 0.88]) {
+    const smp = path.join(tmpDir, 'plan_' + frac + '.webp');
+    try {
+      await run(['-y', '-v', 'error', '-ss', String(Math.max(0, total * frac - sl / 2)), '-t', String(sl), '-i', input, '-an', '-vf', `fps=${rf},${fitFilter(384, cover)}`, '-c:v', 'libwebp_anim', '-loop', '0', '-q:v', '38', '-compression_level', '4', smp]);
+      worst = Math.max(worst, fs.statSync(smp).size / sl);
+    } catch (e) {} finally { try { fs.unlinkSync(smp); } catch (e) {} }
+  }
+  if (!worst) return { n: 1, len: total };
+  const maxLen = Math.max(4, BUDGET / (worst * 1.1));
+  if (total <= maxLen) return { n: 1, len: total };
+  const n = Math.min(20, Math.ceil(total / maxLen));
+  return { n, len: total / n };
+}
+
 async function sendSoundSticker(sock, jid, opts) {
   const B = await import('@whiskeysockets/baileys');
   const d = B.default;
@@ -336,29 +371,66 @@ async function sendSoundSticker(sock, jid, opts) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'snd-'));
   try {
     const ogg = path.join(dir, 'a.ogg'), webpPath = path.join(dir, 's.webp');
-    const maxSec = opts.maxSeconds > 0 ? Math.min(opts.maxSeconds, 900) : 900; // بدون حد 10 ثواني: يطلع بطول الفيديو/الصوت كامل (سقف أمان 15 دقيقة)
+    const maxSec = opts.maxSeconds > 0 ? Math.min(opts.maxSeconds, 900) : 900; // سقف أمان 15 دقيقة
     const ext = inExt;
-    if (!hasAudio) {
-      const wsil = addStickerExif(await toAnimWebp(input, webpPath, { loopImage: false, seconds: 0, cover: opts.fit === 'cover', maxSeconds: maxSec }), opts.packName, opts.publisher);
-      await sock.sendMessage(jid, { sticker: wsil });
-      return;
+    const isVideoSrc = ext !== '.webp' && !['.jpg', '.jpeg', '.png'].includes(ext);
+    const cover = opts.fit === 'cover';
+    const credit = (w) => ((opts.packName || opts.publisher) ? addStickerExif(w, opts.packName, opts.publisher) : w);
+    const up = { upload: sock.waUploadToServer };
+    const say = (t) => { try { if (typeof opts.onInfo === 'function') opts.onInfo(t); } catch (e) {} };
+
+    // الفيديو الطويل: يتقسم لعدة ملصقات متتالية، كل واحد بجودة سليمة (بدل ملصق واحد مشوّه بمربعات)
+    let plan = { n: 1, len: 0 }, vInfo = null;
+    if (isVideoSrc && !reuse) {
+      vInfo = await probe(input);
+      const total = Math.min(vInfo.duration || 0, maxSec);
+      plan = { n: 1, len: total }; // ملصق واحد دايماً: toAnimWebp بينزّل الجودة حسب الحاجة
     }
-    if (!reuse) await toOpus(audioSrc, ogg, maxSec);
+    if (plan.n > 1) {
+      say('📏 الفيديو طويل (' + Math.round(Math.min(vInfo.duration, maxSec)) + ' ثانية): بنقسمه ' + plan.n + ' ملصقات متتالية عشان تبقى الجودة سليمة');
+      for (let k = 0; k < plan.n; k++) {
+        const start = k * plan.len;
+        const w = credit(await toAnimWebp(input, webpPath, { loopImage: false, seconds: 0, cover, start, length: plan.len }));
+        if (hasAudio) {
+          await toOpus(audioSrc, ogg, plan.len, audioSrc === input ? start : 0);
+          const secs = Math.max(1, Math.round((await probe(ogg)).duration) || Math.round(plan.len));
+          await relayAudioSticker(sock, jid, w, ogg, null, secs, up, prepare, genId);
+        } else {
+          await sock.sendMessage(jid, { sticker: w });
+        }
+        if (k < plan.n - 1) await new Promise((r0) => setTimeout(r0, 800));
+      }
+      return { parts: plan.n };
+    }
+
+    if (!hasAudio) {
+      say('🔇 هذا الفيديو ما فيه مسار صوت، فأرسلته ملصق بدون صوت');
+      const wsil = credit(await toAnimWebp(input, webpPath, { loopImage: false, seconds: 0, cover, maxSeconds: maxSec }));
+      await sock.sendMessage(jid, { sticker: wsil });
+      return { parts: 1 };
+    }
+    if (!reuse) {
+      await toOpus(audioSrc, ogg, maxSec);
+      const vol = await maxVolume(ogg);
+      if (vol !== null && vol < -60) say('🔇 تنبيه: الصوت بالملف الأصلي صامت تقريباً');
+    }
     const seconds = reuse ? (Number(reuse.seconds) || 10) : Math.max(1, Math.min(maxSec, Math.round((await probe(ogg)).duration) || 10));
     let webp;
     if (ext === '.webp') webp = fs.readFileSync(input);
-    else webp = await toAnimWebp(input, webpPath, { loopImage: ['.jpg', '.jpeg', '.png'].includes(ext), seconds: Math.min(seconds, 4), cover: opts.fit === 'cover', maxSeconds: maxSec });
-
-    if (opts.packName || opts.publisher) webp = addStickerExif(webp, opts.packName, opts.publisher);
-    const up = { upload: sock.waUploadToServer };
-    const { stickerMessage } = await prepare({ sticker: webp }, up);
-    const audioMessage = reuse ? reuse : (await prepare({ audio: fs.readFileSync(ogg), mimetype: 'audio/ogg; codecs=opus', seconds }, up)).audioMessage;
-    stickerMessage.isAnimated = webp.includes(Buffer.from('ANIM'));
-    stickerMessage.width = 512; stickerMessage.height = 512;
-    stickerMessage.audioMessage = audioMessage;
-
-    await sock.relayMessage(jid, { audioStickerMessage: { message: { stickerMessage } } }, { messageId: genId(sock.user.id) });
+    else webp = await toAnimWebp(input, webpPath, { loopImage: ['.jpg', '.jpeg', '.png'].includes(ext), seconds: Math.min(seconds, 4), cover, maxSeconds: maxSec });
+    webp = credit(webp);
+    await relayAudioSticker(sock, jid, webp, ogg, reuse, seconds, up, prepare, genId);
+    return { parts: 1 };
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
+
+async function relayAudioSticker(sock, jid, webp, oggPath, reuse, seconds, up, prepare, genId) {
+  const { stickerMessage } = await prepare({ sticker: webp }, up);
+  const audioMessage = reuse ? reuse : (await prepare({ audio: fs.readFileSync(oggPath), mimetype: 'audio/ogg; codecs=opus', seconds }, up)).audioMessage;
+  stickerMessage.isAnimated = webp.includes(Buffer.from('ANIM'));
+  stickerMessage.width = 512; stickerMessage.height = 512;
+  stickerMessage.audioMessage = audioMessage;
+  await sock.relayMessage(jid, { audioStickerMessage: { message: { stickerMessage } } }, { messageId: genId(sock.user.id) });
 }
 
 async function sendStickerKeepCtx(sock, jid, webp, ctxRaw) {
