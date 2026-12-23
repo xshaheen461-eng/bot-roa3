@@ -216,14 +216,11 @@ function maxVolume(file) {
 async function toOpus(input, out, maxSec, start) {
   const lim = maxSec > 0 ? ['-t', String(maxSec)] : [];
   const ss = start > 0 ? ['-ss', String(start)] : [];
-  if (maxSec > 10) { // صوت طويل: ترميز واحد سريع (بدل مرحلتين) عشان السيرفر ما يتأخر
-    await run(['-y', '-v', 'error', ...ss, '-i', input, '-vn', ...lim, '-ac', '1', '-ar', '48000', '-c:a', 'libopus', '-b:a', '32k', '-compression_level', '5', out]);
-    return;
-  }
-  const mid = out + '.s1.ogg';
+  // أي مصدر (فيديو MP4 او صوت) يتحول اول لـ MP3 نظيف بتوقيت يبدأ من الصفر، وبعدين لـ Opus
+  const mid = out + '.mid.mp3';
   try {
-    await run(['-y', '-v', 'error', ...ss, '-i', input, '-vn', ...lim, '-c:a', 'libopus', '-b:a', '64k', mid]);
-    await run(['-y', '-v', 'error', '-i', mid, '-ac', '1', '-ar', '48000', '-c:a', 'libopus', '-b:a', '32k', out]);
+    await run(['-y', '-v', 'error', ...ss, '-i', input, '-map', '0:a:0', '-vn', '-map_metadata', '-1', ...lim, '-af', 'aresample=async=1:first_pts=0', '-ac', '1', '-ar', '48000', '-c:a', 'libmp3lame', '-b:a', '96k', mid]);
+    await run(['-y', '-v', 'error', '-i', mid, '-map_metadata', '-1', '-ac', '1', '-ar', '48000', '-c:a', 'libopus', '-b:a', '32k', out]);
   } finally { try { fs.unlinkSync(mid); } catch (e) {} }
 }
 
