@@ -1,10 +1,9 @@
 // ============================================================
-// bancheck.js — v3.0
-// يعتمد على sh4456/checkban-api (فحص مباشر عبر نقطة تسجيل واتساب)
+// bancheck.js — v2.1 (لا يعرض "نشط" إلا برد صريح من الواجهة)
 // ============================================================
 
-const CHECK_API = 'https://checkban-api.vercel.app/api/checkban';
-const CACHE_TTL_MS = 10 * 60 * 1000; // كاش 10 دقائق لكل رقم
+const CHECK_API = 'https://inconnu-check-ban-api.onrender.com/check';
+const CACHE_TTL_MS = 10 * 60 * 1000;
 const _cache = new Map();
 
 function _norm(n) {
@@ -14,7 +13,7 @@ function _norm(n) {
 function interpret(raw) {
   const make = (verdict, label) => ({
     verdict, label,
-    banned: verdict === 'banned' || verdict === 'blocked',
+    banned: verdict === 'banned',
     restricted: verdict === 'restricted',
     active: verdict === 'active'
   });
@@ -23,18 +22,20 @@ function interpret(raw) {
 
   const status = String(raw.status || '').toLowerCase();
 
-  // حالات صريحة من الواجهة
-  if (status === 'banned') return make('banned', '🚫 محظور');
-  if (status === 'blocked') return make('blocked', '⛔ محجوب / محظور');
-  if (status === 'active') return make('active', '✅ نشط');
-  if (status === 'rate_limited') return make('rate_limited', '⏳ مقيّد مؤقتاً (Rate Limited)');
-  if (status === 'not_registered') return make('not_registered', '❌ غير مسجل على واتساب');
-
-  // إذا الواجهة أعادت isBanned صريح
-  if (raw.isBanned === true) return make('banned', '🚫 محظور');
-  if (raw.isBanned === false) return make('active', '✅ نشط');
-
-  // أي شيء آخر = غير معروف (ولا نعتبره نشطاً)
+  if (raw.banned === true || raw.isBanned === true || status === 'banned') {
+    return make('banned', '🚫 محظور');
+  }
+  if (raw.restricted === true || status === 'restricted') {
+    return make('restricted', '⚠️ مقيّد');
+  }
+  // أي خطأ أو حالة غير مفهومة = غير معروف، وليس نشطاً
+  if (raw.error || raw.success === false) return unknown;
+  // مثل reason: "fail" مع banned: false = الواجهة لم تستطع الفحص
+  if (/fail|error|timeout|limit/i.test(String(raw.reason || ''))) return unknown;
+  if (status && !['active', 'ok', 'success'].includes(status)) return unknown;
+  if (raw.banned === false || raw.isBanned === false || status === 'active') {
+    return make('active', '✅ غير محظور (حسب الواجهة)');
+  }
   return unknown;
 }
 
@@ -50,34 +51,25 @@ async function checkStatus(number) {
   }
 
   try {
-    const url = `${CHECK_API}?number=+${clean}`;
-    const res = await fetch(url, {
-      method: 'GET',
-      headers: { 'Accept': 'application/json' },
+    const res = await fetch(CHECK_API, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ number: '+' + clean }),
       signal: AbortSignal.timeout(15000)
     });
 
     if (!res.ok) {
-      console.log('bancheck v3: HTTP', res.status);
+      console.log('bancheck: HTTP', res.status);
       return { ok: false, error: `HTTP ${res.status}` };
     }
 
     const data = await res.json();
-
-    // الواجهة ترجع success:true و status صريح
-    if (data && data.success === true && data.status) {
+    if (interpret(data).verdict === 'unknown') {
+      console.log('bancheck: رد غير مفهوم:', JSON.stringify(data).slice(0, 300));
+    } else {
       _cache.set(clean, { raw: data, t: Date.now() });
-      return { ok: true, raw: data };
     }
-
-    // إذا كان rate_limited من واتساب نفسه
-    if (data && String(data.status || '').toLowerCase() === 'rate_limited') {
-      return { ok: true, raw: data };
-    }
-
-    console.log('bancheck v3: رد غير متوقع:', JSON.stringify(data).slice(0, 300));
-    return { ok: false, error: 'رد غير مفهوم من الواجهة' };
-
+    return { ok: true, raw: data };
   } catch (e) {
     return { ok: false, error: e.message || 'فشل الاتصال' };
   }
@@ -90,11 +82,8 @@ function format(number, raw) {
   lines.push(`📱 الرقم: +${clean}`);
   lines.push(`📊 الحالة: ${info.label}`);
 
-  if (raw && raw.banInfo) {
-    if (raw.banInfo.banType) lines.push(`📌 نوع الحظر: ${raw.banInfo.banType}`);
-    if (raw.banInfo.violationReason) lines.push(`📌 السبب: ${raw.banInfo.violationReason}`);
-    if (raw.banInfo.canAppeal === true) lines.push('✅ يمكن الاستئناف عبر واتساب');
-    else if (raw.banInfo.canAppeal === false) lines.push('⛔ حظر دائم — لا يمكن الاستئناف');
+  if (raw && raw.reason) {
+    lines.push(`📌 السبب: ${raw.reason}`);
   }
 
   return lines.join('\n');
@@ -125,7 +114,7 @@ async function handleAccountCheck(from, text, extractAllNumbers, replyFn) {
 
     await replyFn(
       `『 🔎 حالة الحساب 』\n\n${format(num, result.raw)}\n\n` +
-      `⚠️ المصدر: واجهة طرف ثالث غير رسمية — قد تخطئ`
+      `⚠️ المصدر: واجهة طرف ثالث غير رسمية — قد تخطئ، ولا تكشف التقييد بشكل موثوق`
     );
   }
 }
