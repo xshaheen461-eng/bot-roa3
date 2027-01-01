@@ -30,6 +30,8 @@ function interpret(raw) {
   }
   // أي خطأ أو حالة غير مفهومة = غير معروف، وليس نشطاً
   if (raw.error || raw.success === false) return unknown;
+  // مثل reason: "fail" مع banned: false = الواجهة لم تستطع الفحص
+  if (/fail|error|timeout|limit/i.test(String(raw.reason || ''))) return unknown;
   if (status && !['active', 'ok', 'success'].includes(status)) return unknown;
   if (raw.banned === false || raw.isBanned === false || status === 'active') {
     return make('active', '✅ غير محظور (حسب الواجهة)');
