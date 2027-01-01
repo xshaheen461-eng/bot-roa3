@@ -1,5 +1,5 @@
 // ============================================================
-// bancheck.js — v2.0 (API بديل مجاني)
+// bancheck.js — v2.1 (لا يعرض "نشط" إلا برد صريح من الواجهة)
 // ============================================================
 
 const CHECK_API = 'https://inconnu-check-ban-api.onrender.com/check';
@@ -8,6 +8,33 @@ const _cache = new Map();
 
 function _norm(n) {
   return String(n || '').replace(/[^0-9]/g, '');
+}
+
+function interpret(raw) {
+  const make = (verdict, label) => ({
+    verdict, label,
+    banned: verdict === 'banned',
+    restricted: verdict === 'restricted',
+    active: verdict === 'active'
+  });
+  const unknown = make('unknown', '❓ غير معروف');
+  if (!raw || typeof raw !== 'object') return unknown;
+
+  const status = String(raw.status || '').toLowerCase();
+
+  if (raw.banned === true || raw.isBanned === true || status === 'banned') {
+    return make('banned', '🚫 محظور');
+  }
+  if (raw.restricted === true || status === 'restricted') {
+    return make('restricted', '⚠️ مقيّد');
+  }
+  // أي خطأ أو حالة غير مفهومة = غير معروف، وليس نشطاً
+  if (raw.error || raw.success === false) return unknown;
+  if (status && !['active', 'ok', 'success'].includes(status)) return unknown;
+  if (raw.banned === false || raw.isBanned === false || status === 'active') {
+    return make('active', '✅ غير محظور (حسب الواجهة)');
+  }
+  return unknown;
 }
 
 async function checkStatus(number) {
@@ -30,34 +57,20 @@ async function checkStatus(number) {
     });
 
     if (!res.ok) {
+      console.log('bancheck: HTTP', res.status);
       return { ok: false, error: `HTTP ${res.status}` };
     }
 
     const data = await res.json();
-    _cache.set(clean, { raw: data, t: Date.now() });
+    if (interpret(data).verdict === 'unknown') {
+      console.log('bancheck: رد غير مفهوم:', JSON.stringify(data).slice(0, 300));
+    } else {
+      _cache.set(clean, { raw: data, t: Date.now() });
+    }
     return { ok: true, raw: data };
   } catch (e) {
     return { ok: false, error: e.message || 'فشل الاتصال' };
   }
-}
-
-function interpret(raw) {
-  if (!raw || typeof raw !== 'object') {
-    return { verdict: 'unknown', label: '❓ غير معروف', banned: false, restricted: false, active: false };
-  }
-
-  // الواجهة الجديدة ترجع banned: true/false و reason
-  if (raw.banned === true) {
-    return { verdict: 'banned', label: '🚫 محظور', banned: true, restricted: false, active: false };
-  }
-  // بعض الواجهات ترجع status
-  if (raw.status === 'banned') {
-    return { verdict: 'banned', label: '🚫 محظور', banned: true, restricted: false, active: false };
-  }
-  if (raw.banned === false) {
-    return { verdict: 'active', label: '✅ نشط', banned: false, restricted: false, active: true };
-  }
-  return { verdict: 'unknown', label: '❓ غير معروف', banned: false, restricted: false, active: false };
 }
 
 function format(number, raw) {
@@ -78,7 +91,7 @@ async function isDangerous(number) {
   const r = await checkStatus(number);
   if (!r.ok) return { dangerous: false, error: r.error };
   const info = interpret(r.raw);
-  return { dangerous: info.banned, info, raw: r.raw };
+  return { dangerous: info.banned || info.restricted, info, raw: r.raw };
 }
 
 async function handleAccountCheck(from, text, extractAllNumbers, replyFn) {
@@ -93,14 +106,13 @@ async function handleAccountCheck(from, text, extractAllNumbers, replyFn) {
     const result = await checkStatus(num);
 
     if (!result.ok) {
-      await replyFn(`❌ فشل الاستعلام عن +${num}: ${result.error}`);
+      await replyFn(`❌ فشل الفحص عن +${num}: ${result.error}\nالحالة غير معروفة.`);
       continue;
     }
 
-    const formatted = format(num, result.raw);
     await replyFn(
-      `『 🔎 حالة الحساب 』\n\n${formatted}\n\n` +
-      `⚠️ المصدر: واجهة طرف ثالث — للإشارة فقط`
+      `『 🔎 حالة الحساب 』\n\n${format(num, result.raw)}\n\n` +
+      `⚠️ المصدر: واجهة طرف ثالث غير رسمية — قد تخطئ، ولا تكشف التقييد بشكل موثوق`
     );
   }
 }
