@@ -1,4 +1,4 @@
-// bancheck.js — v6.0 (فحص شامل للكل: تسجيل + أجهزة مرتبطة + قنوات + تقييد + سجل)
+// bancheck.js — v7.0 (فحص شامل لكل رقم + تصنيف مفنش/قوي/عادي)
 const fs = require('fs');
 const crypto = require('crypto');
 const CH_FILE = 'channels_tracked.json';
@@ -29,16 +29,18 @@ const has = (list, n) => !!(list && list.map(jidNum).includes(n));
 
 function trackNewsletterJid() {}
 
-function trackChannelsFromMessage(sender, msg) {
+function trackChannelsFromMessage(sender, msg, remoteJid) {
   try {
+    if (remoteJid && String(remoteJid).endsWith('@newsletter')) return;
     const s = jidNum(sender);
     if (!s || !msg) return;
     const u = HOOKS.unwrapMsg ? HOOKS.unwrapMsg(msg) : msg;
     const set = USER_CHANNELS[s] || (USER_CHANNELS[s] = new Set());
     for (const k in u) {
-      const info = u[k] && u[k].contextInfo && u[k].contextInfo.forwardedNewsletterMessageInfo;
+      const m = u[k] || {};
+      const info = m.contextInfo && m.contextInfo.forwardedNewsletterMessageInfo;
       if (info && info.newsletterJid) { set.add(String(info.newsletterJid)); dirty = true; }
-      if (u[k] && u[k].newsletterJid) { set.add(String(u[k].newsletterJid)); dirty = true; }
+      if (m.newsletterJid) { set.add(String(m.newsletterJid)); dirty = true; }
     }
     const txt = String(u.conversation || (u.extendedTextMessage && u.extendedTextMessage.text) || '');
     for (const m of txt.matchAll(/whatsapp\.com\/channel\/([A-Za-z0-9]+)/gi)) { set.add('link:' + m[1]); dirty = true; }
@@ -47,7 +49,9 @@ function trackChannelsFromMessage(sender, msg) {
 
 async function fetchMyChannelCount(sock) {
   try {
-    const id = typeof sock.generateMessageTag === 'function' ? sock.generateMessageTag() : crypto.randomBytes(8).toString('hex');
+    const id = (sock && typeof sock.generateMessageTag === 'function')
+      ? sock.generateMessageTag()
+      : crypto.randomBytes(8).toString('hex');
     const res = await sock.query({
       tag: 'iq',
       attrs: { id, type: 'get', to: '@s.whatsapp.net', xmlns: 'w:mex' },
@@ -55,19 +59,24 @@ async function fetchMyChannelCount(sock) {
     }, 10000);
     const node = (res.content || []).find((c) => c.tag === 'result');
     if (!node) return null;
-    const body = JSON.parse(Buffer.from(node.content).toString());
+    const raw = Buffer.isBuffer(node.content) ? node.content.toString() : String(node.content || '');
+    const body = JSON.parse(raw);
     const list = body && body.data && body.data.xwa2_newsletter_subscribed;
     return Array.isArray(list) ? list.length : null;
-  } catch (e) { return null; }
+  } catch (e) {
+    console.log('bancheck channels:', e.message);
+    return null;
+  }
 }
 
 async function getChannelCount(num, sock, isSelf) {
   const n = jidNum(num);
+  const tracked = (USER_CHANNELS[n] || new Set()).size;
   if (isSelf) {
     const c = await fetchMyChannelCount(sock);
-    return { count: c, source: c === null ? 'تعذرت القراءة' : 'من واتساب مباشرة' };
+    return { count: c === null ? tracked : c, tracked, source: c === null ? 'مرصود (تعذر المباشر)' : 'مباشر من واتساب' };
   }
-  return { count: (USER_CHANNELS[n] || new Set()).size, source: 'مرصود بالبوت' };
+  return { count: tracked, tracked, source: 'مرصود من القنوات/الروابط' };
 }
 
 function splitCC(num) {
@@ -88,16 +97,20 @@ async function checkV2(num) {
     };
     const res = await fetch('https://v.whatsapp.net/v2/exist', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'WhatsApp/2.24.10.79 Android/30' },
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': 'WhatsApp/2.24.10.79 Android/30',
+        'Accept': '*/*'
+      },
       body: new URLSearchParams(params).toString(),
       signal: AbortSignal.timeout(8000)
     });
     const d = await res.json().catch(() => null);
-    if (!d) return { ok: false };
+    if (!d) return { ok: false, error: 'HTTP ' + res.status };
     const st = String(d.status || '').toLowerCase();
     if (st === 'ok') {
-      const banned = d.banned === true;
-      const registered = d.registered !== false;
+      const banned = d.banned === true || String(d.banned) === 'true';
+      const registered = d.registered !== false && String(d.registered) !== 'false';
       return { ok: true, banned, registered, restricted: false, status: banned ? 'banned' : (registered ? 'active' : 'not_registered'), reason: d.reason || '' };
     }
     return { ok: false, error: d.reason || st || 'fail' };
@@ -108,12 +121,12 @@ async function getDevicesInfo(sock, n) {
   let primary = false, linked = 0, ok = false;
   try {
     const list = await sock.getUSyncDevices([n + '@s.whatsapp.net'], false, false);
-    const mine = (list || []).filter(d => String(d.user) === n);
+    const mine = (list || []).filter(d => String(d.user) === n || jidNum(d.user) === n || jidNum(d.jid) === n);
     ok = mine.length > 0;
     const linkedSet = new Set();
     for (const d of mine) {
-      const dev = String(d.device || '0');
-      if (dev === '0') primary = true;
+      const dev = String(d.device ?? '0');
+      if (dev === '0' || dev === '' || dev === 'undefined') primary = true;
       else if (dev !== '99') linkedSet.add(dev);
     }
     linked = linkedSet.size;
@@ -127,7 +140,11 @@ async function checkFullProfile(number, opts = {}) {
   const c = _cache.get(n);
   if (c && Date.now() - c.t < TTL && !opts.force) return { ...c.data, cached: true };
 
-  const me = sock && sock.user ? [jidNum(sock.user.id), jidNum(sock.user.lid)] : [];
+  const me = [];
+  if (sock && sock.user) {
+    if (sock.user.id) me.push(jidNum(sock.user.id));
+    if (sock.user.lid) me.push(jidNum(sock.user.lid));
+  }
   if (HOOKS.OWNER_NUMBER) me.push(jidNum(HOOKS.OWNER_NUMBER));
   const isSelf = me.includes(n);
   const jid = n + '@s.whatsapp.net';
@@ -138,7 +155,7 @@ async function checkFullProfile(number, opts = {}) {
     if (Array.isArray(r) && r[0]) registered = !!r[0].exists;
   } catch (e) {}
 
-  const v2 = isSelf ? { ok: true, banned: false, registered: true, status: 'active', restricted: false } : await checkV2(n);
+  const v2 = isSelf ? { ok: true, banned: false, registered: true, status: 'active' } : await checkV2(n);
   if (v2.ok && v2.registered === false) registered = false;
   if (v2.ok && v2.registered === true && registered === null) registered = true;
 
@@ -154,12 +171,18 @@ async function checkFullProfile(number, opts = {}) {
   try { const s = await sock.fetchStatus(jid).catch(() => null); about = !!(s && (s.status || String(s).trim())); } catch (e) {}
   try { if (typeof sock.getBusinessProfile === 'function') { const b = await sock.getBusinessProfile(jid).catch(() => null); business = !!(b && (b.description || b.category || b.email)); } } catch (e) {}
 
-  let groupsCount = 0, isGroupAdmin = false;
+  let groupsCount = 0, isGroupAdmin = false, username = '';
   for (const gjid in (HOOKS.META_CACHE || {})) {
     const g = HOOKS.META_CACHE[gjid] && HOOKS.META_CACHE[gjid].m;
     if (!g || !g.participants) continue;
-    const p = g.participants.find(x => jidNum(x.id) === n || (x.phoneNumber && jidNum(x.phoneNumber) === n) || (x.lid && jidNum(x.lid) === n));
-    if (p) { groupsCount++; if (p.admin) isGroupAdmin = true; }
+    const p = g.participants.find(x =>
+      jidNum(x.id) === n || (x.phoneNumber && jidNum(x.phoneNumber) === n) || (x.lid && jidNum(x.lid) === n)
+    );
+    if (p) {
+      groupsCount++;
+      if (p.admin) isGroupAdmin = true;
+      if (p.username) username = p.username;
+    }
   }
 
   const banRecord = (HOOKS.BAN_REASONS && HOOKS.BAN_REASONS[n]) || null;
@@ -171,51 +194,57 @@ async function checkFullProfile(number, opts = {}) {
 
   const channels = await getChannelCount(n, sock, isSelf);
 
-  let statusKey = 'active', statusLabel = '✅ نشط', isRestrictedNow = false;
+  let statusKey = 'active', statusLabel = '✅ مسجل ونشط على واتساب';
   if (isSelf) {
-    statusKey = 'active'; statusLabel = '✅ غير محظور (البوت متصل به الآن)';
-    if (lock && lock.isActive) { statusKey = 'restricted'; statusLabel = '⚠️ مقيد من بدء محادثات جديدة'; isRestrictedNow = true; }
+    statusLabel = '✅ غير محظور (البوت متصل به الآن)';
+    if (lock && lock.isActive) { statusKey = 'restricted'; statusLabel = '⚠️ مقيد من بدء محادثات جديدة'; }
   } else if (v2.ok && v2.banned) {
     statusKey = 'banned'; statusLabel = '🚫 محظور (حسب واتساب)';
-  } else if (v2.ok && v2.status === 'not_registered') {
+  } else if ((v2.ok && v2.status === 'not_registered') || registered === false) {
     statusKey = 'not_registered'; statusLabel = '🚫 غير مسجل / محظور على واتساب';
-  } else if (registered === false) {
-    statusKey = 'not_registered'; statusLabel = '🚫 غير مسجل أو محظور على واتساب';
-  } else if (v2.ok && v2.restricted) {
-    statusKey = 'restricted'; statusLabel = '⚠️ مقيد / حظر مؤقت'; isRestrictedNow = true;
   } else if (banRecord) {
-    statusKey = 'flagged_history'; statusLabel = '⚠️ عليه سجل طرد/بلاغ سابق بالبوت'; isRestrictedNow = true;
-  } else if (registered === true || (v2.ok && v2.status === 'active')) {
-    statusKey = 'active'; statusLabel = '✅ مسجل ونشط على واتساب';
-  } else {
-    statusKey = 'active'; statusLabel = '✅ نشط حسب المتاح';
+    statusKey = 'flagged_history'; statusLabel = '⚠️ نشط لكن عليه سجل طرد/بلاغ داخل البوت';
   }
 
-  let risk = 0;
-  if (statusKey === 'banned') risk += 75;
-  if (statusKey === 'not_registered') risk += 50;
-  if (isRestrictedNow) risk += 50;
-  if (banRecord) risk += 25;
-  if (inBlack) risk += 25;
-  if (isKnownBot) risk += 25;
-  if (dev.linked >= 1) risk += Math.min(30, dev.linked * 15);
-  if (isSelf && channels.count >= 30) risk += 10;
-  if (isGroupAdmin) risk += 5;
-  if (groupsCount >= 10) risk += 5;
-  if (inWhite) risk = Math.max(0, risk - 20);
-  risk = Math.max(0, Math.min(100, risk));
+  // حساب قوة الرقم (مفنش/قوي/عادي) — نقاط حقيقية فقط
+  let score = 0;
+  if (statusKey === 'banned' || statusKey === 'not_registered') score += 95;
+  if (statusKey === 'restricted') score += 55;
+  if (banRecord) score += 30;
+  if (inBlack) score += 30;
+  if (isKnownBot) score += 30;
 
-  let reportPower = 'طبيعي / لا توجد إشارات خطر', reportsToBanGroup = 'يحتاج بلاغات كثيرة (10+)';
-  if (risk >= 70) { reportPower = 'خطر عالٍ جداً'; reportsToBanGroup = '2 إلى 3 بلاغات'; }
-  else if (risk >= 45) { reportPower = 'خطر عالٍ'; reportsToBanGroup = '3 إلى 5 بلاغات'; }
-  else if (risk >= 20) { reportPower = 'خطر متوسط'; reportsToBanGroup = '6 إلى 9 بلاغات'; }
+  if (dev.linked >= 3) score += 35;
+  else if (dev.linked === 2) score += 25;
+  else if (dev.linked === 1) score += 10;
+
+  const ch = channels.count || 0;
+  if (ch >= 30) score += 30;
+  else if (ch >= 10) score += 15;
+  else if (ch >= 3) score += 10;
+  else if (ch >= 1) score += 5;
+
+  if (business) score += 10;
+  if (username) score += 5;
+  if (pfp && about) score += 5;
+  if (groupsCount >= 10) score += 10;
+  else if (groupsCount >= 3) score += 5;
+  if (isGroupAdmin) score += 5;
+  if (inWhite) score -= 15;
+  score = Math.max(0, Math.min(100, score));
+
+  let farmLabel = 'رقم عادي / خفيف';
+  let reportsToBan = 'يحتاج بلاغات كثيرة (10+)';
+  if (score >= 75) { farmLabel = '🔥 رقم مفنش / قوي جداً'; reportsToBan = '2 إلى 3 بلاغات'; }
+  else if (score >= 45) { farmLabel = '⚡ رقم قوي'; reportsToBan = '3 إلى 5 بلاغات'; }
+  else if (score >= 20) { farmLabel = '📱 رقم نشط متوسط'; reportsToBan = '6 إلى 9 بلاغات'; }
 
   const data = {
-    ok: true, number: n, isSelf, registered, statusKey, statusLabel, isRestrictedNow,
+    ok: true, number: n, isSelf, registered, statusKey, statusLabel,
     v2Ok: v2.ok, v2Error: v2.error || '', lock, devices: dev,
-    profile: { pfp, about, business }, channels,
+    profile: { pfp, about, business, username }, channels,
     groupsCount, isGroupAdmin, name, inBlack, inWhite, isKnownBot, banRecord, lidMapped,
-    risk, reportPower, reportsToBanGroup
+    score, farmLabel, reportsToBan
   };
   _cache.set(n, { data, t: Date.now() });
   return data;
@@ -223,29 +252,33 @@ async function checkFullProfile(number, opts = {}) {
 
 function formatProfile(p) {
   const lines = ['『 🔎 فحص الحساب 』', '', `📱 الرقم: +${p.number}${p.isSelf ? ' (رقم البوت)' : ''}`];
+  if (p.name) lines.push(`👤 الاسم: ${p.name}`);
+  if (p.lidMapped) lines.push(`🆔 LID: ${p.lidMapped}`);
+  lines.push(`📊 الحالة: ${p.statusLabel}`);
+
   if (p.isSelf) {
-    lines.push('📊 الحظر: ✅ غير محظور (البوت متصل به الآن)');
+    lines.push('🛡️ الحظر: ✅ غير محظور');
     if (!p.lock) lines.push('⚠️ التقييد: تعذر فحصه');
     else if (p.lock.isActive) {
       const t = p.lock.timeEnforcementEnds ? new Date(Number(p.lock.timeEnforcementEnds) * 1000) : null;
-      lines.push('⚠️ التقييد: مقيد من بدء محادثات جديدة' + (t && !isNaN(t) ? ' حتى ' + t.toLocaleString('en-GB') : ''));
+      lines.push('⚠️ التقييد: مقيد حالياً من بدء المحادثات' + (t && !isNaN(t) ? ' حتى ' + t.toLocaleString('en-GB') : ''));
     } else lines.push('⚠️ التقييد: لا يوجد تقييد على بدء المحادثات');
-    lines.push(`📡 القنوات المتابعة: ${p.channels.count === null ? 'تعذرت القراءة' : p.channels.count}`);
   } else {
-    lines.push(`📊 الحالة: ${p.statusLabel}`);
-    if (p.registered === true) lines.push('📲 مسجل في واتساب: نعم');
-    else if (p.registered === false) lines.push('📲 مسجل في واتساب: لا (محذوف/محظور/غير مسجل)');
-    else lines.push('📲 مسجل في واتساب: تعذر');
-    lines.push(`⚠️ مقيد حالياً؟: ${p.isRestrictedNow ? 'نعم / عليه إشارة' : 'لا توجد إشارة تقييد'}`);
-    lines.push(`📱 الأجهزة المرتبطة: ${p.devices.linked} إضافية | الأساسي: ${p.devices.primary ? 'موجود' : 'غير ظاهر'}`);
-    lines.push(`👤 صورة: ${p.profile.pfp ? 'نعم' : 'لا'} | نبذة: ${p.profile.about ? 'نعم' : 'لا'} | أعمال: ${p.profile.business ? 'نعم' : 'لا'}`);
-    lines.push(`📡 القنوات المتابعة (مرصود): ${p.channels.count}`);
+    lines.push(`📲 مسجل في واتساب: ${p.registered === true ? 'نعم' : p.registered === false ? 'لا (محذوف/محظور/غير مسجل)' : 'تعذر — لا إشارة'}`);
+    lines.push(`🚫 حظر/تقييد من واتساب: ${p.statusKey === 'banned' || p.statusKey === 'not_registered' ? 'نعم (محظور/غير مسجل)' : p.statusKey === 'restricted' ? 'مقيد' : 'لا توجد إشارة حظر مباشرة'}`);
+    lines.push('ℹ️ تقييم التقييد الداخلي لغير رقم البوت: واتساب يخفيه بروتوكولياً — التصنيف أدناه من الأجهزة والقنوات والنشاط والسجل');
   }
+
+  lines.push(`📱 الأجهزة المرتبطة: ${p.devices.linked} إضافية | الأساسي: ${p.devices.primary ? 'موجود' : 'غير ظاهر'}`);
+  lines.push(`👤 البروفايل: صورة ${p.profile.pfp ? 'نعم' : 'لا'} | نبذة ${p.profile.about ? 'نعم' : 'لا'} | أعمال ${p.profile.business ? 'نعم' : 'لا'}${p.profile.username ? ' | يوزر: @' + p.profile.username : ''}`);
+  lines.push(`📡 القنوات المتابعة: ${p.channels.count} (${p.channels.source})`);
+  lines.push(`🏷️ القروبات المشترك بها: ${p.groupsCount}${p.isGroupAdmin ? ' (مشرف 👑)' : ''}`);
+
   lines.push('', '📋 سجل البوت:');
-  lines.push(p.banRecord ? `• طرد سابق: ${p.banRecord.reason || '-'} (${p.banRecord.group || '-'})` : '• طرد سابق: لا يوجد');
+  lines.push(p.banRecord ? `• طرد/بلاغ سابق: ${p.banRecord.reason || '-'} (${p.banRecord.group || '-'})` : '• طرد/بلاغ سابق: لا يوجد');
   lines.push(`• أسود: ${p.inBlack ? 'نعم 🚫' : 'لا'} | أبيض: ${p.inWhite ? 'نعم ✅' : 'لا'} | بوت معروف: ${p.isKnownBot ? 'نعم 🤖' : 'لا'}`);
-  lines.push(`• القروبات: ${p.groupsCount}${p.isGroupAdmin ? ' (مشرف 👑)' : ''}`);
-  lines.push('', `📈 قوة الخطر: ${p.risk}/100 | ${p.reportPower} | تبنيد القروب: ${p.reportsToBanGroup}`);
+
+  lines.push('', `🧮 التصنيف: ${p.farmLabel} | قوة الرقم: ${p.score}/100 | تبنيد القروب: ${p.reportsToBan}`);
   return lines.join('\n');
 }
 
@@ -257,7 +290,7 @@ async function isDangerous(number, opts) {
   const sock = getSock(opts);
   if (sock) {
     const v2 = await checkV2(n);
-    if (v2.ok && (v2.banned || v2.restricted)) return { dangerous: true, info: { label: v2.banned ? 'محظور' : 'مقيد' } };
+    if (v2.ok && (v2.banned || v2.restricted || v2.registered === false)) return { dangerous: true, info: { label: v2.banned ? 'محظور' : v2.restricted ? 'مقيد' : 'غير مسجل' } };
     const dev = await getDevicesInfo(sock, n);
     if (dev.linked >= 2) return { dangerous: true, info: { label: 'أجهزة مرتبطة متعددة (' + dev.linked + ')' } };
   }
@@ -275,8 +308,12 @@ function resolveTargets({ from, text, ctx, quotedParticipant, msg }) {
   if (ctx && ctx.mentionedJid) for (const j of ctx.mentionedJid) add(j);
   if (quotedParticipant) add(quotedParticipant);
   if (HOOKS.extractAllNumbers) for (const n of HOOKS.extractAllNumbers(text || '')) add(n);
-  if (!out.length && from && !String(from).endsWith('@g.us')) add((msg && msg.key && msg.key.remoteJidAlt) || from);
-  if (!out.length && msg && msg.key && msg.key.participant) add(msg.key.participant);
+  if (!out.length && from && !String(from).endsWith('@g.us')) {
+    add((msg && msg.key && (msg.key.remoteJidAlt || msg.key.remoteJid)) || from);
+  }
+  if (!out.length && msg && msg.key) {
+    add(msg.key.participantAlt || msg.key.participant);
+  }
   return out;
 }
 
