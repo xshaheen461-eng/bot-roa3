@@ -55,12 +55,6 @@ function findGroup(input) {
 }
 
 async function appealGroup(sock, groupJid, reason) {
-  // مع zapo-baileys نستخدم دالة zapo الأصلية
-  const z = sock.zapo && sock.zapo.group;
-  if (z && typeof z.submitGroupSuspensionAppeal === 'function') {
-    const x = await z.submitGroupSuspensionAppeal(groupJid, { reason });
-    return { success: x.success, code: x.responseCode || 'UNKNOWN', error: x.errorMessage || '' };
-  }
   const variables = { input: {
     group_jid: String(groupJid).split('@')[0],
     appeal_reason: reason,
