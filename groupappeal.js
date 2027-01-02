@@ -88,12 +88,17 @@ async function handleAppealCommand({ sock, from, text, reply }) {
   const send = (t) => reply(control, t);
   try {
     const raw = String(text || '').replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[۰-۹]/g, (d) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
-    const m = raw.match(/استرجاع\s+(\d{10,}@g\.us|\d{1,3})(?=\s|$)/i);
+    const m = raw.match(/(استرجاع|بلاغ)\s+(\d{10,}@g\.us|\d{1,3})(?=\s|$)/i);
     if (!m) return await send('اكتب: .استرجاع <رقم القروب أو JID> [رابط اختياري]');
     const userLink = (raw.match(/https:\/\/chat\.whatsapp\.com\/[A-Za-z0-9_-]+/) || [])[0];
     remember();
-    const g = findGroup(m[1].toLowerCase());
-    if (!g) return await send('❌ ما لقيت قروب برقم ' + m[1] + ' (اكتب .قروبات)');
+    const g = findGroup(m[2].toLowerCase());
+    if (!g) return await send('❌ ما لقيت قروب برقم ' + m[2] + ' (اكتب .قروبات)');
+    if (m[1] === 'بلاغ') {
+      // نص جاهز للنسخ: صاحب البوت يرسله بنفسه من: الإعدادات > المساعدة > تواصل معنا
+      await send('📋 انسخ الرسالة التالية وأرسلها من: الإعدادات > المساعدة > تواصل معنا');
+      return await send('Hello WhatsApp Support,\nMy group was suspended and I believe this was a mistake. I am an admin of this group and I have requested a review. Please check it and restore it.\nGroup name: ' + (g.name || 'Unknown') + '\nGroup ID: ' + g.jid + '\nThank you.');
+    }
     let link = userLink || g.link || '';
     if (userLink) { (cache.groups[g.jid] || (cache.groups[g.jid] = {})).link = userLink; remember(); }
     else try {
