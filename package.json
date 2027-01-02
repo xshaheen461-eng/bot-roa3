@@ -2,10 +2,14 @@
   "name": "bot-roa3-v34",
   "version": "34.0.0",
   "main": "index.js",
-  "scripts": { "start": "node index.js" },
-  "engines": { "node": ">=20.0.0" },
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "dependencies": {
-    "zapo-baileys": "^1.0.0",
+    "@whiskeysockets/baileys": "npm:zapo-baileys@latest",
     "@ffprobe-installer/ffprobe": "^2.1.2",
     "express": "^4.19.2",
     "qrcode": "^1.5.4",
