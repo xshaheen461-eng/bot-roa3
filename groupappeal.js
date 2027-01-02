@@ -1,5 +1,4 @@
-// groupappeal.js — v1.0
-// إرسال استئناف للقروب المحظور عبر zapo-js / zapo-baileys
+// groupappeal.js — v4.0 (متوافق مع zapo-baileys)
 let HOOKS = {};
 const init = (h) => Object.assign(HOOKS, h || {});
 
@@ -14,26 +13,19 @@ function getControlGroup() {
   if (typeof v === 'function') { try { v = v(); } catch (e) {} }
   return String(v || '');
 }
-function getGroupName(jid) {
-  try {
-    const fn = HOOKS.getGroupName;
-    if (typeof fn === 'function') return fn(jid);
-  } catch (e) {}
-  return jid;
-}
 
-// دالة إرسال الاستئناف
+// إرسال طلب استئناف القروب عبر zapo-js
 async function appealGroup(sock, groupJid, reason) {
   try {
-    // المحاولة 1: عبر الكائن group في zapo (الواجهة الأصلية)
-    if (sock.group && typeof sock.group.submitGroupSuspensionAppeal === 'function') {
-      const res = await sock.group.submitGroupSuspensionAppeal(groupJid, {
+    // المحاولة 1: عبر الكائن zapo.group (الواجهة الأصلية)
+    if (sock.zapo && sock.zapo.group && typeof sock.zapo.group.submitGroupSuspensionAppeal === 'function') {
+      const res = await sock.zapo.group.submitGroupSuspensionAppeal(groupJid, {
         appealReason: reason || 'Group suspended by mistake'
       });
       return { ok: true, method: 'zapo-native', result: res };
     }
 
-    // المحاولة 2: عبر client.group إذا كان المحول يمرر client
+    // المحاولة 2: عبر client.group (إذا كان المحول يمرر client)
     if (sock.client && sock.client.group && typeof sock.client.group.submitGroupSuspensionAppeal === 'function') {
       const res = await sock.client.group.submitGroupSuspensionAppeal(groupJid, {
         appealReason: reason || 'Group suspended by mistake'
@@ -79,7 +71,7 @@ async function handleAppealCommand(opts) {
   }
 
   const idx = parseInt(m[1], 10);
-  // جلب القائمة من الكاشات المتاحة في البوت
+
   let list = [];
   try {
     if (typeof HOOKS.GROUP_LIST === 'function') list = HOOKS.GROUP_LIST() || [];
