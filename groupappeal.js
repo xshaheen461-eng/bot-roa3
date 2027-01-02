@@ -1,119 +1,100 @@
-// groupappeal.js — v4.0 (متوافق مع zapo-baileys)
-let HOOKS = {};
-const init = (h) => Object.assign(HOOKS, h || {});
+// استئناف تعليق القروب عبر استعلام MEX من Baileys (نفس استعلام zapo-js 1.14.0)
+const fs = require('fs');
+const CACHE_FILE = 'groups_cache.json';
+const DOC_ID = '25946115325088226'; // GroupSuspensionAppeal
+let deps = {};
+let cache = { list: [], groups: {} };
+try { const c = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8')); cache = { list: c.list || [], groups: c.groups || {} }; } catch (e) {}
+let timer = null;
 
-function getSock(o) {
-  if (o && o.sock) { try { return typeof o.sock === 'function' ? o.sock() : o.sock; } catch (e) {} }
-  let s = HOOKS.sock;
-  if (typeof s === 'function') { try { s = s(); } catch (e) {} }
-  return s;
-}
-function getControlGroup() {
-  let v = HOOKS.CONTROL_GROUP;
-  if (typeof v === 'function') { try { v = v(); } catch (e) {} }
-  return String(v || '');
+const get = (k) => (typeof deps[k] === 'function' ? deps[k]() : undefined);
+
+// نحفظ الأسماء وترتيب القائمة، لأن القروب المحظور قد يختفي لاحقاً
+function remember() {
+  try {
+    const add = (jid, name) => {
+      if (!String(jid).endsWith('@g.us')) return;
+      const g = cache.groups[jid] || (cache.groups[jid] = {});
+      if (name && name !== jid) g.name = name;
+    };
+    const gl = get('GROUP_LIST') || [];
+    if (gl.length) cache.list = gl.map((g) => g.jid);
+    gl.forEach((g) => add(g.jid, g.name || g.subject));
+    const fl = get('fahsList') || {};
+    (fl.jids || []).forEach((j, i) => add(j, (fl.names || [])[i]));
+    Object.entries(get('groupNameCache') || {}).forEach(([j, n]) => add(j, n));
+    fs.writeFileSync(CACHE_FILE, JSON.stringify(cache));
+  } catch (e) { console.log('groupappeal cache:', e.message); }
 }
 
-// إرسال طلب استئناف القروب عبر zapo-js
+function init(d) {
+  deps = d || {};
+  clearInterval(timer);
+  timer = setInterval(remember, 60 * 1000);
+}
+
+// الرقم = ترتيب .قروبات
+function findGroup(n) {
+  const gl = get('GROUP_LIST') || [];
+  const jid = gl.length ? (gl[n - 1] && gl[n - 1].jid) : cache.list[n - 1];
+  return jid ? { jid, ...(cache.groups[jid] || {}) } : null;
+}
+
 async function appealGroup(sock, groupJid, reason) {
-  try {
-    // المحاولة 1: عبر الكائن zapo.group (الواجهة الأصلية)
-    if (sock.zapo && sock.zapo.group && typeof sock.zapo.group.submitGroupSuspensionAppeal === 'function') {
-      const res = await sock.zapo.group.submitGroupSuspensionAppeal(groupJid, {
-        appealReason: reason || 'Group suspended by mistake'
-      });
-      return { ok: true, method: 'zapo-native', result: res };
-    }
-
-    // المحاولة 2: عبر client.group (إذا كان المحول يمرر client)
-    if (sock.client && sock.client.group && typeof sock.client.group.submitGroupSuspensionAppeal === 'function') {
-      const res = await sock.client.group.submitGroupSuspensionAppeal(groupJid, {
-        appealReason: reason || 'Group suspended by mistake'
-      });
-      return { ok: true, method: 'zapo-client', result: res };
-    }
-
-    // المحاولة 3: عبر query مباشر (احتياطي)
-    if (typeof sock.query === 'function') {
-      const id = (typeof sock.generateMessageTag === 'function')
-        ? sock.generateMessageTag()
-        : Date.now().toString(16);
-      const res = await sock.query({
-        tag: 'iq',
-        attrs: { id, type: 'get', to: '@s.whatsapp.net', xmlns: 'w:mex' },
-        content: [{
-          tag: 'query',
-          attrs: { query_id: 'xwa2_group_submit_suspension_appeal' },
-          content: Buffer.from(JSON.stringify({
-            variables: { group_jid: groupJid, appeal_reason: reason || '' }
-          }))
-        }]
-      }, 8000);
-      return { ok: true, method: 'mex-query', result: res };
-    }
-
-    return { ok: false, error: 'لا توجد طريقة متاحة لإرسال الاستئناف' };
-  } catch (e) {
-    return { ok: false, error: e.message || 'فشل الاستئناف' };
+  // مع zapo-baileys نستخدم دالة zapo الأصلية
+  const z = sock.zapo && sock.zapo.group;
+  if (z && typeof z.submitGroupSuspensionAppeal === 'function') {
+    const x = await z.submitGroupSuspensionAppeal(groupJid, { reason });
+    return { success: x.success, code: x.responseCode || 'UNKNOWN', error: x.errorMessage || '' };
   }
+  const variables = { input: {
+    group_jid: String(groupJid).split('@')[0],
+    appeal_reason: reason,
+    debug_info: '{}'
+  } };
+  const res = await sock.query({
+    tag: 'iq',
+    attrs: { id: sock.generateMessageTag(), type: 'get', to: '@s.whatsapp.net', xmlns: 'w:mex' },
+    content: [{ tag: 'query', attrs: { query_id: DOC_ID }, content: Buffer.from(JSON.stringify({ variables })) }]
+  });
+  const node = Array.isArray(res.content) && res.content.find((c) => c.tag === 'result');
+  if (!node) throw new Error('رد غير متوقع من واتساب');
+  const json = JSON.parse(Buffer.from(node.content).toString('utf8'));
+  if (json.errors && json.errors.length) throw new Error(json.errors.map((e) => e.message).join(', '));
+  const r = (json.data && json.data.wa_create_group_suspension_appeal) || {};
+  return {
+    success: r.response_code === 'SUCCESS' || r.response_code === 'APPEAL_ALREADY_EXISTS',
+    code: r.response_code || 'UNKNOWN',
+    error: r.error_message || ''
+  };
 }
 
-// أمر .استرجاع [رقم القروب]
-async function handleAppealCommand(opts) {
-  const { from, text, reply } = opts;
-  const sock = getSock(opts);
-  const send = async (t) => { try { await reply(from, t); } catch (e) {} };
-
-  const m = String(text || '').match(/^[.．]?\s*استرجاع\s+(\d{1,3})\s*$/i);
-  if (!m) {
-    await send('❌ الاستخدام: .استرجاع [رقم القروب من قائمة .قروبات]');
-    return true;
-  }
-
-  const idx = parseInt(m[1], 10);
-
-  let list = [];
+async function handleAppealCommand({ sock, from, text, reply }) {
+  const control = get('CONTROL_GROUP') || from;
+  const send = (t) => reply(control, t);
   try {
-    if (typeof HOOKS.GROUP_LIST === 'function') list = HOOKS.GROUP_LIST() || [];
-    else if (typeof HOOKS.GROUP_LIST === 'object' && HOOKS.GROUP_LIST) list = HOOKS.GROUP_LIST;
-    if (!list.length && typeof HOOKS.fahsList === 'function') {
-      const fl = HOOKS.fahsList();
-      if (fl && fl.jids) list = fl.jids.map((jid, i) => ({ jid, name: (fl.names && fl.names[i]) || jid }));
-    }
-  } catch (e) {}
-
-  if (!list.length) {
-    await send('❌ قائمة القروبات غير متاحة. اكتب .قروبات أولاً ثم أعد المحاولة.');
-    return true;
-  }
-
-  const target = list[idx - 1];
-  if (!target) {
-    await send('❌ رقم القروب غير موجود في القائمة.');
-    return true;
-  }
-
-  const groupJid = target.jid || target.id || target;
-  const groupName = target.name || target.subject || groupJid;
-
-  await send(`⏳ جاري إرسال طلب مراجعة للقروب: ${groupName} ...`);
-
-  const res = await appealGroup(sock, groupJid, 'Group suspended by mistake');
-
-  let msg = '';
-  if (res.ok) {
-    msg = `✅ تم إرسال طلب المراجعة بنجاح.\n🏷️ القروب: ${groupName}\n🆔 المعرف: ${groupJid}\n⚙️ الطريقة: ${res.method}`;
-    if (res.result && res.result.success !== undefined) msg += `\n📌 النتيجة: ${JSON.stringify(res.result).slice(0, 200)}`;
-  } else {
-    msg = `⚠️ تعذر إرسال الاستئناف برمجياً.\n🏷️ القروب: ${groupName}\n📌 السبب: ${res.error || 'خطأ غير معروف'}`;
-  }
-  await send(msg);
-
-  const ctrl = getControlGroup();
-  if (ctrl && from !== ctrl && sock) {
-    try { await sock.sendMessage(ctrl, { text: `📋 نتيجة الاسترجاع من ${from}:\n\n${msg}` }); } catch (e) {}
-  }
-  return true;
+    const m = String(text || '').match(/استرجاع\s+(\d{1,3})/);
+    if (!m) return await send('اكتب: .استرجاع <رقم القروب>');
+    remember();
+    const g = findGroup(Number(m[1]));
+    if (!g) return await send('❌ ما لقيت قروب برقم ' + m[1] + ' (اكتب .قروبات)');
+    let link = g.link || '';
+    try {
+      const code = await sock.groupInviteCode(g.jid);
+      if (code) {
+        link = 'https://chat.whatsapp.com/' + code;
+        (cache.groups[g.jid] || (cache.groups[g.jid] = {})).link = link;
+        remember();
+      }
+    } catch (e) {}
+    const info = '\n🏷️ ' + (g.name || 'بدون اسم') + '\n🆔 ' + g.jid + '\n🔗 ' + (link || 'لا يوجد رابط');
+    try {
+      const r = await appealGroup(sock, g.jid, 'We believe this group was suspended by mistake. Please review it.');
+      if (r.code === 'APPEAL_ALREADY_EXISTS') await send('ℹ️ يوجد استئناف سابق لهذا القروب' + info);
+      else if (r.success) await send('✅ تم إرسال الاستئناف' + info);
+      else await send('❌ رفض واتساب الطلب: ' + r.code + ' ' + r.error + info);
+    } catch (e) { await send('❌ فشل الاستئناف: ' + e.message + info); }
+  } catch (e) { console.log('groupappeal:', e.message); }
 }
 
 module.exports = { init, appealGroup, handleAppealCommand };
