@@ -91,7 +91,20 @@ async function handleAppealCommand({ sock, from, text, reply }) {
     if (m[1] === 'بلاغ') {
       // نص جاهز للنسخ: صاحب البوت يرسله بنفسه من: الإعدادات > المساعدة > تواصل معنا
       await send('📋 انسخ الرسالة التالية وأرسلها من: الإعدادات > المساعدة > تواصل معنا');
-      return await send('Hello WhatsApp Support,\nMy group was suspended and I believe this was a mistake. I am an admin of this group and I have requested a review. Please check it and restore it.\nGroup name: ' + (g.name || 'Unknown') + '\nGroup ID: ' + g.jid + '\nThank you.');
+      return await send([
+        'Subject: URGENT: Wrongful Ban - Please Restore My Group',
+        'Dear WhatsApp Support Team,',
+        'I am the admin of the WhatsApp group below, which has been unfairly suspended without any warning or valid reason:',
+        'Group ID: ' + g.jid,
+        'I confirm with full responsibility that this group does NOT violate WhatsApp Terms of Service, Privacy Policy, or Community Guidelines.',
+        'There is no spam, no illegal content, no hate speech, no harassment, and no prohibited material in this group.',
+        'This ban has caused great harm to me and to all members, as the group is used for legitimate and respectful communication.',
+        'I believe this suspension was caused by an automated system mistake or by false / malicious reports.',
+        'I strongly request a MANUAL HUMAN REVIEW of this case, not an automatic reply, and the immediate restoration of my group.',
+        'If there is a specific reason for this ban, please explain it clearly so I can address it. Banning without explanation is unfair.',
+        'I trust WhatsApp\'s justice system and I hope you will correct this mistake as soon as possible.',
+        'Thank you.',
+      ].join('\n\n'));
     }
     let link = userLink || g.link || '';
     if (userLink) { (cache.groups[g.jid] || (cache.groups[g.jid] = {})).link = userLink; remember(); }
